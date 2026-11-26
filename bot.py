@@ -69,14 +69,14 @@ RYMA_AI_ENABLED = _e("RYMA_AI_ENABLED", "1") == "1"
 RYMA_AI_PROVIDER = "hybrid_rules"  # local deterministic MTF rules; optional ML is auxiliary
 RYMA_AI_API_KEY = _e("RYMA_AI_API_KEY", _e("OPENAI_API_KEY"))
 RYMA_AI_BASE_URL = _e("RYMA_AI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-RYMA_AI_MODEL = "Ryma v10 MTF rules"
+RYMA_AI_MODEL = "Ryma v11 Dual Systems (L_vol_break / S_keltner)"
 RYMA_AI_TIMEOUT = max(15, _int("RYMA_AI_TIMEOUT", 45))
 RYMA_AI_MAX_TOKENS = max(300, min(3000, _int("RYMA_AI_MAX_TOKENS", 600)))
 # Free-tier protection: serialize calls, keep below the observed 8 RPM ceiling,
 # and cap daily requests. Values can be overridden in Railway if Google changes quotas.
 RYMA_AI_MIN_INTERVAL = max(5, _int("RYMA_AI_MIN_INTERVAL", 8))
 RYMA_AI_DAILY_CALL_CAP = max(1, _int("RYMA_AI_DAILY_CALL_CAP", 20))
-RYMA_AI_USAGE_PATH = _e("RYMA_AI_USAGE_PATH", "/app/ryma_ai_usage.json")
+RYMA_AI_USAGE_PATH = _e("RYMA_AI_USAGE_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "ryma_ai_usage.json"))
 RYMA_AI_BACKTEST_MAX_CALLS = max(100, min(3000, _int("RYMA_AI_BACKTEST_MAX_CALLS", 1200)))
 RYMA_AI_TEMPERATURE = 0.1
 RYMA_ML_ENABLED = True  # optional auxiliary classifier; the MTF rules engine controls live decisions
@@ -87,7 +87,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto v10 Adaptive Hybrid Engine RC7.0 · 2026-11-20"
+BOT_VERSION = "Ryma Crypto v11 Dual Systems · L_vol_break + S_keltner · 2026-11-26"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -129,6 +129,16 @@ def _btn(text, style=None, **kw):
         return InlineKeyboardButton(t, **kw)
 
 EXCLUDE_TICKERS = {"MU","SPCX","SNXX","SOXS","CL","TSLA","AAPL","NVDA","META","GOOG","AMZN","MSFT","NFLX","AMD","INTC","BABA","COIN","MSTR","GME","AMC"}
+
+# Tokenised equities / commodities listed on crypto venues (OKX, Gate, ...).
+# They are NOT crypto pairs: never scan, grade or publish them as coin signals.
+TOKENIZED_TRADFI = {
+    "XNVDA","XTSLA","XAAPL","XMSFT","XGOOGL","XAMZN","XMETA","XAMD","XINTC","XNFLX",
+    "XQQQ","XSPY","XSPCX","XSOXL","XCRCL","XMSTR","XSNDK","XSKHY","XMU","XCOIN",
+    "XHOOD","XPLTR","XAVGO","XTSM","XBRK","XJPM","XGS","XBA","XAU","XAUT","PAXG",
+    "XAG","XPT","XCL","XNG","XEUR","XGBP","XJPY",
+}
+EXCLUDE_TICKERS |= TOKENIZED_TRADFI
 
 REFERRAL_LINKS = {
     "binance": ("Binance","https://www.binance.com/register?ref=WELCOMBAKC"),
@@ -212,33 +222,47 @@ CYCLE_PREDICT=14400; CYCLE_ALPHA_SUMMARY=14400; CYCLE_BOTTOMS_AUTO=21600
 CYCLE_GOLDEN=18000; CYCLE_PROMO=604800; CROSS_CHECK_INTERVAL=3600
 SMART_PROFIT_DAYS=99; SMART_MAX_AGE_DAYS=3; SMART_FORCE_DAYS=99   # live-only early exits off: live == backtest (48h time stop only)
 SMART_FILL_TRIGGER=0.8; CLEANUP_EVERY_CYCLES=12
-BE_OFFSET_R=0.05; TRAIL_ATR=2.0; MAX_HOLD_HOURS=48; MAX_HOLD=12   # hard cap: 48 hours (12 x 4H bars)
+BE_OFFSET_R=0.05; TRAIL_ATR=5.0; MAX_HOLD_HOURS=168; MAX_HOLD=42  # 4H systems: up to ~7 days (research avg hold)
 
-# ===== Ryma v10: single source of truth (live signals, radars, tracking and /bt all read THESE numbers) =====
-V10_RR=(1.0,1.7,2.6,3.8); V10_FRACS=(0.35,0.30,0.20,0.15)      # targets in R and the share closed at each
-V10_ATR_MULT=1.6; V10_RISK_MIN_PCT=0.0035; V10_RISK_MAX_PCT=0.025  # stop = 1.6*ATR(15m) clamped to 0.35%..2.5%
-V10_EXEC_TF="15m"; V10_MAX_HOLD_BARS=192                          # 192 x 15m = 48 hours maximum
+# ===== Ryma v11 Dual Systems (from quantitative research 2022-2026, 16 perps, 4H) =====
+# LONG-ONLY  : L_vol_break  — volume-confirmed Donchian(20) breakout above EMA200
+# SHORT-ONLY : S_keltner    — Keltner lower-band break inside confirmed downtrend
+# Systems are INDEPENDENT: different rules, different stops, different trails.
+V10_RR=(1.0,1.7,2.6,3.8); V10_FRACS=(0.35,0.30,0.20,0.15)      # optional partial TPs in R (trail is primary exit)
+# Long: stop 4.0×ATR(4H), trail 5.0×ATR | Short: stop 3.0×ATR(4H), trail 4.0×ATR
+V10_ATR_MULT=4.0; V10_RISK_MIN_PCT=0.008; V10_RISK_MAX_PCT=0.06   # wider stops for 4H systems; clamp 0.8%..6%
+V10_EXEC_TF="4h"; V10_MAX_HOLD_BARS=42                           # ~7 days on 4H (research avg hold ~168h long / 124h short)
 FUNDING_8H=0.0001                                                # funding estimate charged per 8h held (live + /bt)
-ALLOW_C_POSTS=_e("ALLOW_C_POSTS","0")=="1"                      # grade C = radar only (no confirmed 15M trigger): never published unless explicitly enabled
+ALLOW_C_POSTS=_e("ALLOW_C_POSTS","0")=="1"                      # grade C = radar only: never published unless enabled
 FREE_TP_COUNT=3; VIP_TP_COUNT=4                                  # FREE sees 3 targets, VIP sees 4
-VIP_B_PER_DAY=_int("VIP_B_PER_DAY",3); VIP_B_MIN_SCORE=_int("VIP_B_MIN_SCORE",7)   # best B setups are ALSO sent to VIP (4 targets)
-VIP_RESULTS_IN_FREE=_e("VIP_RESULTS_IN_FREE","1")=="1"         # mirror VIP results (wins AND losses) into FREE as teasers
-VIP_CHART_MODE=_e("VIP_CHART_MODE","pattern").lower()           # pattern = chart only for A trades / when a pattern is detected
-RYMA_AUTOPOST=_e("RYMA_AUTOPOST","0" if TRENDSPIDER_ENABLED else "1")=="1"   # own scanner: off when TrendSpider is the trigger
-SHORT_FREE_LOOP=_e("SHORT_FREE_LOOP","0")=="1"                  # legacy RSI-only short list for FREE: off by default
+VIP_B_PER_DAY=_int("VIP_B_PER_DAY",3); VIP_B_MIN_SCORE=_int("VIP_B_MIN_SCORE",7)
+VIP_RESULTS_IN_FREE=_e("VIP_RESULTS_IN_FREE","1")=="1"
+VIP_CHART_MODE=_e("VIP_CHART_MODE","pattern").lower()
+RYMA_AUTOPOST=_e("RYMA_AUTOPOST","0" if TRENDSPIDER_ENABLED else "1")=="1"
+SHORT_FREE_LOOP=_e("SHORT_FREE_LOOP","0")=="1"
 BT_MAX_DECISIONS=max(200,min(50000,_int("BT_MAX_DECISIONS",20000)))
 SHADOW_MAX_OPEN=60
 
-# ===== v10 tunables: ONE parameter set shared by live signals, tracking and every backtest ========================
-V10_DEFAULTS=dict(stop_tf="15m",stop_k=1.6,min_adx=0.0,cooldown=0,rr="base")
+# User risk preference: ~10% capital allocation, leverage capped 10–20×.
+# Internal risk-per-trade remains conservative (1% equity risk) so leverage stays low.
+USER_CAPITAL_ALLOC_PCT=0.10          # suggested notional base ≈ 10% of equity
+USER_MAX_LEVERAGE=20                 # hard ceiling; prefer 10–15× in practice
+USER_RISK_PCT=0.01                   # 1% equity risk per trade (position size = risk$ / stop_distance)
+
+# ===== v11 tunables: shared by live, tracking and backtest ===============================================
+V10_DEFAULTS=dict(stop_tf="4h",stop_k=4.0,min_adx=0.0,cooldown=0,rr="base",
+                  long_stop_k=4.0,long_trail_k=5.0,long_vol=0.30,
+                  short_stop_k=3.0,short_trail_k=4.0,short_vol=0.50)
 V10_RR_SETS={"base":(1.0,1.7,2.6,3.8),"runner":(1.5,2.5,4.0,6.0)}
-REAL_FEE=0.0005; REAL_SLIP=0.0002     # realistic majors cost (taker 0.05% + 0.02% slippage per side), shown next to the configured one
+REAL_FEE=0.0005; REAL_SLIP=0.0002     # realistic majors cost (taker 0.05% + 0.02% slippage per side)
 
 def _v10_clean(p):
     out=dict(V10_DEFAULTS); out.update(p or {})
-    if out["stop_tf"] not in ("15m","1h"): raise ValueError("stop_tf must be 15m or 1h")
+    if out["stop_tf"] not in ("15m","1h","4h"): raise ValueError("stop_tf must be 15m, 1h or 4h")
     out["stop_k"]=float(out["stop_k"]); out["min_adx"]=float(out["min_adx"]); out["cooldown"]=int(out["cooldown"])
-    if not 0.5<=out["stop_k"]<=3.0: raise ValueError("stop_k must be within 0.5..3")
+    for k in ("long_stop_k","long_trail_k","short_stop_k","short_trail_k","long_vol","short_vol"):
+        if k in out: out[k]=float(out[k])
+    if not 0.5<=out["stop_k"]<=6.0: raise ValueError("stop_k must be within 0.5..6")
     if not 0<=out["min_adx"]<=40: raise ValueError("min_adx must be within 0..40")
     if not 0<=out["cooldown"]<=96: raise ValueError("cooldown must be within 0..96 (15m bars)")
     if out["rr"] not in V10_RR_SETS: raise ValueError("rr must be base or runner")
@@ -339,6 +363,13 @@ class Store:
             with self.lock: self.dirty.difference_update(keys)
         except Exception as e:
             self.remote_msg = f"flush fail: {str(e)[:60]}"
+            # Remote write failed: keep a local snapshot so a restart cannot
+            # reload a stale Gist and silently drop everything written since boot.
+            try:
+                with self.lock:
+                    with open(self.local_path, "w", encoding="utf-8") as fh:
+                        json.dump(self.data, fh, ensure_ascii=False)
+            except Exception as _ex: log.debug('local backup failed: %s', _ex)
     def start_flusher(self,every=20):
         def loop():
             while True:
@@ -392,7 +423,7 @@ TEXTS = {
         "close_btn": "❌ إغلاق",
         "calc_prompt": "🧮 **حاسبة إدارة المخاطر ({sym})**\n\nأرسل رأس مالك ونسبة المخاطرة مفصولة بمسافة.\nمثال: `1000 2`",
         "port_prompt": "📊 **إضافة {sym} للمحفظة**\n\nكم المبلغ الذي استثمرته بالدولار؟\nمثال: `100`",
-        "risk_res": "🧮 **نتيجة إدارة المخاطر لـ {sym}:**\n\n💰 رأس المال: ${cap}\n🛑 المخاطرة ({risk_pct}%): ${risk_amt:.2f}\n➡️ حجم العقد: {size:.4f}\n💵 قيمة الصفقة: ${value:.2f}\n\n⚙️ **الرافعة المقترحة:** {lev:.1f}x\n<i>(استخدم دائماً العزل Isolated)</i>",
+        "risk_res": "🧮 **نتيجة إدارة المخاطر لـ {sym}:**\n\n💰 رأس المال: ${cap}\n🛑 المخاطرة ({risk_pct}%): ${risk_amt:.2f}\n➡️ حجم العقد: {size:.4f}\n💵 قيمة الصفقة: ${value:.2f}\n\n⚙️ **الرافعة المقترحة:** {lev:.1f}x (حد أقصى 10–20×)\n📌 تخصيص مقترح ≈ 10% من رأس المال\n<i>(استخدم دائماً العزل Isolated)</i>",
         "risk_err": "⚠️ صيغة خاطئة (مثال: 1000 2)",
         "port_added": "✅ تمت إضافة {sym} إلى محفظتك (${amount}).",
         "port_err": "⚠️ أرسل رقماً صحيحاً (مثال: 100)",
@@ -424,7 +455,7 @@ TEXTS = {
         "close_btn": "❌ Close",
         "calc_prompt": "🧮 **Risk Calculator ({sym})**\n\nSend your capital and risk % separated by a space.\nExample: `1000 2`",
         "port_prompt": "📊 **Add {sym} to Portfolio**\n\nHow much did you invest in USD?\nExample: `100`",
-        "risk_res": "🧮 **Risk Management Result for {sym}:**\n\n💰 Capital: ${cap}\n🛑 Risk ({risk_pct}%): ${risk_amt:.2f}\n➡️ Position Size: {size:.4f}\n💵 Position Value: ${value:.2f}\n\n⚙️ **Suggested Leverage:** {lev:.1f}x\n<i>(Always use Isolated margin)</i>",
+        "risk_res": "🧮 **Risk Management Result for {sym}:**\n\n💰 Capital: ${cap}\n🛑 Risk ({risk_pct}%): ${risk_amt:.2f}\n➡️ Position Size: {size:.4f}\n💵 Position Value: ${value:.2f}\n\n⚙️ **Suggested Leverage:** {lev:.1f}x (cap 10–20×)\n📌 Suggested allocation ≈ 10% of capital\n<i>(Always use Isolated margin)</i>",
         "risk_err": "⚠️ Invalid format (e.g., 1000 2)",
         "port_added": "✅ {sym} added to your portfolio (${amount}).",
         "port_err": "⚠️ Send a valid number (e.g., 100)",
@@ -1269,7 +1300,7 @@ def bottom_radar(sym):
         if rebound<BOTTOM_MIN_REBOUND or vr<BOTTOM_MIN_VOL_RATIO: return None
         grade=r.get("grade","C")
         r.update(diff=round(diff,1),rsi=round(rsi,1),rebound=round(rebound,2),vol_ratio=round(vr,2),
-                 severity={"A":"فرصة قوية وفق v10","B":"فرصة جيدة وفق v10","C":"مراقبة عالية المخاطر"}.get(grade,"مراقبة"))
+                 severity={"A":"فرصة قوية وفق v11 Dual","B":"فرصة جيدة وفق v11 Dual","C":"مراقبة عالية المخاطر"}.get(grade,"مراقبة"))
         return r
     except Exception: return None
 
@@ -1713,109 +1744,225 @@ def _ai_usage_write(state):
 
 
 def v10_levels(price,side,atr,atr_1h=None,params=None):
-    """The ONLY place where v10 stop/targets are built (decision, live tracking and backtest share it)."""
+    """Stop/targets for the dual systems. Primary exit is trailing stop; TPs are optional partials.
+    Long uses 4.0×ATR stop / 5.0×ATR trail; Short uses 3.0×ATR stop / 4.0×ATR trail (research)."""
     prm=params or v10_params()
     price=float(price); side=int(side)
-    atr=float(atr) if atr is not None and np.isfinite(atr) and float(atr)>0 else price*0.004
-    ref=atr
-    if prm["stop_tf"]=="1h" and atr_1h is not None and np.isfinite(atr_1h) and float(atr_1h)>0: ref=float(atr_1h)
-    risk=min(max(ref*prm["stop_k"],price*V10_RISK_MIN_PCT),price*V10_RISK_MAX_PCT)
-    rr=V10_RR_SETS[prm["rr"]]
-    return {"entry":price,"sl":price-side*risk,"risk":risk,"atr":atr,
-            "tps":[{"px":price+side*risk*r,"pct":round(100*risk*r/price,3),"frac":f,"hit":False,"src":"V10_HYBRID"}
-                   for r,f in zip(rr,V10_FRACS)]}
+    atr=float(atr) if atr is not None and np.isfinite(atr) and float(atr)>0 else price*0.01
+    # side-specific stop multiplier from research
+    stop_k = float(prm.get("long_stop_k",4.0)) if side==1 else float(prm.get("short_stop_k",3.0))
+    trail_k = float(prm.get("long_trail_k",5.0)) if side==1 else float(prm.get("short_trail_k",4.0))
+    risk = max(atr * stop_k, price * V10_RISK_MIN_PCT)
+    risk = min(risk, price * V10_RISK_MAX_PCT)
+    rr = V10_RR_SETS[prm.get("rr","base")]
+    return {
+        "entry": price,
+        "sl": price - side * risk,
+        "risk": risk,
+        "atr": atr,
+        "stop_k": stop_k,
+        "trail_k": trail_k,
+        "tps": [{"px": price + side * risk * r, "pct": round(100 * risk * r / price, 3),
+                 "frac": f, "hit": False, "src": "V11_DUAL"}
+                for r, f in zip(rr, V10_FRACS)],
+    }
 
 
 def _v10_trigger_mask(m15):
-    """Vectorised twin of the 15M trigger in the decision (liquidity sweep/reclaim OR volume breakout, either side).
-    Used to skip bars that can never be an opportunity; tests assert it equals the decision's own trigger."""
-    prior_hi=m15["high"].shift(1).rolling(20).max(); prior_lo=m15["low"].shift(1).rolling(20).min()
-    o,h,l,c=m15["open"],m15["high"],m15["low"],m15["close"]; rv=m15["rvol"].fillna(0)
-    low_sweep=(l<prior_lo)&(c>prior_lo)&(c>o); high_sweep=(h>prior_hi)&(c<prior_hi)&(c<o)
-    brk_up=(c>prior_hi)&(rv>=1.15); brk_dn=(c<prior_lo)&(rv>=1.15)
-    return (low_sweep|brk_up|high_sweep|brk_dn)
+    """Kept for compatibility with older backtest helpers; dual systems use 4H signals."""
+    prior_hi = m15["high"].shift(1).rolling(20).max()
+    prior_lo = m15["low"].shift(1).rolling(20).min()
+    o, h, l, c = m15["open"], m15["high"], m15["low"], m15["close"]
+    rv = m15["rvol"].fillna(0)
+    low_sweep = (l < prior_lo) & (c > prior_lo) & (c > o)
+    high_sweep = (h > prior_hi) & (c < prior_hi) & (c < o)
+    brk_up = (c > prior_hi) & (rv >= 1.15)
+    brk_dn = (c < prior_lo) & (rv >= 1.15)
+    return low_sweep | brk_up | high_sweep | brk_dn
+
+
+def _ensure_dual_indicators(df):
+    """Add indicators required by L_vol_break / S_keltner if missing."""
+    need = ("ema200" not in df.columns or "atr" not in df.columns or
+            "rvol" not in df.columns or "kc_dn" not in df.columns)
+    if not need:
+        return df
+    d = add_indicators(df, 100)
+    # Donchian 20 (shifted = prior highest/lowest)
+    d["dc_h20"] = d["high"].rolling(20).max().shift(1)
+    d["dc_l20"] = d["low"].rolling(20).min().shift(1)
+    # Keltner channel (SMA20 ± 2×ATR)
+    mid = d["close"].rolling(20).mean()
+    d["kc_up"] = mid + 2.0 * d["atr"]
+    d["kc_dn"] = mid - 2.0 * d["atr"]
+    # ATR percentile rank (0–1) over 100 bars — same as research atr_rank
+    atr_pct = d["atr"] / d["close"].replace(0, np.nan)
+    d["atr_rank"] = atr_pct.rolling(100, min_periods=30).rank(pct=True)
+    return d
 
 
 def _ryma_v10_hybrid_decision(sym, df_1h, df_15m, price, ai_context, params=None):
-    """Ryma v10 Adaptive Hybrid: 4H regime + 1H confirmation + 15M liquidity trigger.
-    An OPPORTUNITY needs all three (regime aligned, 1H confirmed, fresh 15M trigger). Anything less is a
-    RADAR reading (setup forming) and is graded C, so it can never be mistaken for a confirmed entry."""
-    prm=params or v10_params()
-    d4=(ai_context or {}).get("_df_4h")
-    if d4 is None or len(d4)<210: raise NoData(f"{sym}: 4H context unavailable")
-    if df_1h is None or len(df_1h)<205: raise NoData(f"{sym}: 1H context unavailable")
-    if df_15m is None or len(df_15m)<60: raise NoData(f"{sym}: 15M trigger context unavailable")
-    need=lambda x: "ema200" not in x.columns or "adx" not in x.columns
-    d4=add_indicators(d4,100) if need(d4) else d4
-    h1=add_indicators(df_1h,100) if need(df_1h) else df_1h
-    m15=add_indicators(df_15m,50) if need(df_15m) else df_15m
-    a,b,c=d4.iloc[-1],h1.iloc[-1],m15.iloc[-1]
-    adx4=float(a["adx"]) if np.isfinite(a["adx"]) else 0.0
-    bull4=(float(a["ema50"])>float(a["ema200"]) and float(a["close"])>float(a["ema50"]))
-    bear4=(float(a["ema50"])<float(a["ema200"]) and float(a["close"])<float(a["ema50"]))
-    bull1=(float(b["ema20"])>float(b["ema50"]) and float(b["close"])>float(b["ema50"]) and float(b["macd_hist"])>0)
-    bear1=(float(b["ema20"])<float(b["ema50"]) and float(b["close"])<float(b["ema50"]) and float(b["macd_hist"])<0)
-    if bull4 and not bear4: side=1
-    elif bear4 and not bull4: side=-1
-    else: side=1 if float(a["ema50"])>=float(a["ema200"]) else -1
-    prev=m15.iloc[-21:-1]
-    prior_hi=float(prev["high"].max()); prior_lo=float(prev["low"].min())
-    rv=float(c["rvol"]) if np.isfinite(c["rvol"]) else 0.0
-    low_sweep=float(c["low"])<prior_lo and float(c["close"])>prior_lo and float(c["close"])>float(c["open"])
-    high_sweep=float(c["high"])>prior_hi and float(c["close"])<prior_hi and float(c["close"])<float(c["open"])
-    breakout_up=float(c["close"])>prior_hi and rv>=1.15
-    breakout_dn=float(c["close"])<prior_lo and rv>=1.15
-    rsi15=float(c["rsi"]) if np.isfinite(c["rsi"]) else 50.0
-    vol_ok=rv>=1.0
-    trigger=(low_sweep or breakout_up) if side==1 else (high_sweep or breakout_dn)
-    confirm=bull1 if side==1 else bear1
-    regime_ok=bull4 if side==1 else bear4
-    score=0
-    score+=2 if regime_ok else 0
-    score+=2 if confirm else 0
-    score+=2 if trigger else 0
-    score+=1 if adx4>=18 else 0
-    score+=1 if vol_ok else 0
-    score+=1 if ((45<=rsi15<=72) if side==1 else (28<=rsi15<=55)) else 0
-    opportunity=bool(regime_ok and confirm and trigger and adx4>=prm["min_adx"])
-    grade=("A" if score>=8 else "B") if opportunity else "C"
-    warnings=[]
-    reasons=[f"4H regime={'bullish' if bull4 else 'bearish' if bear4 else 'mixed'}; ADX={adx4:.1f}",
-             f"1H confirmation={'yes' if confirm else 'no'}",
-             f"15M trigger={'liquidity sweep/reclaim' if (low_sweep or high_sweep) else 'breakout' if (breakout_up or breakout_dn) else 'not confirmed'}"]
-    if not regime_ok: warnings.append("نظام 4H غير متوافق مع الاتجاه")
-    if not confirm: warnings.append("تأكيد 1H غير مكتمل")
-    if not trigger: warnings.append("محفز 15M غير مكتمل؛ هذه قراءة رادار للمراقبة وليست فرصة")
-    if adx4<max(18,prm["min_adx"]): warnings.append("ADX منخفض؛ السوق قد يكون عرضياً أو أقل من الحد المطلوب")
-    if not opportunity: warnings.append("ليست فرصة مؤكدة (درجة C): الشروط الثلاثة غير متوفرة معاً")
-    atr=float(c["atr"]) if np.isfinite(c["atr"]) and float(c["atr"])>0 else float(price)*0.004
-    atr_1h=float(b["atr"]) if np.isfinite(b["atr"]) else None
-    lv=v10_levels(price,side,atr,atr_1h,prm)
-    return {"side":side,"grade":grade,"score":score,"opportunity":opportunity,"reasons":reasons,"warnings":warnings,
-            "factors":{"regime_4h":"bullish" if bull4 else "bearish" if bear4 else "mixed",
-                       "regime_aligned":bool(regime_ok),"confirm_1h":bool(confirm),"trigger_15m":bool(trigger),
-                       "adx_4h":round(adx4,2),"rvol_15m":round(rv,2) if rv else None},
-            "atr":atr,"atr_1h":atr_1h,"lv":lv,"forced":not opportunity,"strategy":"Ryma v10 Adaptive Hybrid",
-            "confidence":None,"confidence_type":"not_calibrated",
-            "setup":"LGR / Breakout MTF","invalidation":"إغلاق 15M خلف مستوى الوقف"}
+    """Ryma v11 Dual Systems (independent long & short).
+
+    LONG  (L_vol_break):  close > EMA200  AND  close > highest(high,20).shift(1)
+                          AND volume > 1.5× SMA(vol,20)  AND atr_rank >= 0.30
+    SHORT (S_keltner):    close < EMA200  AND  EMA50 < EMA200
+                          AND close < (SMA20 − 2×ATR)  AND atr_rank >= 0.50
+
+    Decision is taken on the last CLOSED 4H bar. Opportunity = signal true on that bar.
+    Grade A/B/C reflects strength of confirmation (volume, ADX, lower-TF alignment).
+    """
+    prm = params or v10_params()
+    d4 = (ai_context or {}).get("_df_4h")
+    if d4 is None or len(d4) < 210:
+        raise NoData(f"{sym}: 4H context unavailable")
+    d4 = _ensure_dual_indicators(d4)
+    a = d4.iloc[-1]
+    close = float(a["close"])
+    atr4 = float(a["atr"]) if np.isfinite(a["atr"]) and float(a["atr"]) > 0 else close * 0.01
+    adx4 = float(a["adx"]) if np.isfinite(a.get("adx", np.nan)) else 0.0
+    rvol = float(a["rvol"]) if np.isfinite(a.get("rvol", np.nan)) else 0.0
+    atr_rank = float(a["atr_rank"]) if np.isfinite(a.get("atr_rank", np.nan)) else 0.0
+    ema50 = float(a["ema50"]) if np.isfinite(a["ema50"]) else close
+    ema200 = float(a["ema200"]) if np.isfinite(a["ema200"]) else close
+    dc_h20 = float(a["dc_h20"]) if np.isfinite(a.get("dc_h20", np.nan)) else close
+    kc_dn = float(a["kc_dn"]) if np.isfinite(a.get("kc_dn", np.nan)) else close
+
+    # ----- LONG signal (L_vol_break) -----
+    long_regime = close > ema200
+    long_trigger = close > dc_h20
+    long_vol = rvol > 1.5
+    long_vol_filter = atr_rank >= float(prm.get("long_vol", 0.30))
+    long_ok = bool(long_regime and long_trigger and long_vol and long_vol_filter)
+
+    # ----- SHORT signal (S_keltner) -----
+    short_regime = (close < ema200) and (ema50 < ema200)
+    short_trigger = close < kc_dn
+    short_vol_filter = atr_rank >= float(prm.get("short_vol", 0.50))
+    short_ok = bool(short_regime and short_trigger and short_vol_filter)
+
+    # Prefer the side that actually fired; if both (rare) prefer the stronger volume side
+    if long_ok and not short_ok:
+        side = 1
+    elif short_ok and not long_ok:
+        side = -1
+    elif long_ok and short_ok:
+        side = 1 if rvol >= 1.5 else -1
+    else:
+        # No confirmed signal → radar / regime bias only
+        side = 1 if close >= ema200 else -1
+
+    opportunity = long_ok or short_ok
+
+    # Optional lower-TF alignment (improves grade, does not invent a signal)
+    confirm_1h = False
+    if df_1h is not None and len(df_1h) >= 50:
+        h1 = add_indicators(df_1h, 100) if "ema50" not in df_1h.columns else df_1h
+        b = h1.iloc[-1]
+        if side == 1:
+            confirm_1h = (float(b["close"]) > float(b["ema50"]) and
+                          float(b.get("macd_hist", 0) or 0) >= 0)
+        else:
+            confirm_1h = (float(b["close"]) < float(b["ema50"]) and
+                          float(b.get("macd_hist", 0) or 0) <= 0)
+
+    score = 0
+    if opportunity:
+        score += 3
+    if (long_ok and long_regime) or (short_ok and short_regime):
+        score += 2
+    if confirm_1h:
+        score += 1
+    if adx4 >= 18:
+        score += 1
+    if (side == 1 and rvol >= 2.0) or (side == -1 and atr_rank >= 0.70):
+        score += 1
+    if atr_rank >= (0.40 if side == 1 else 0.60):
+        score += 1
+
+    if opportunity:
+        grade = "A" if score >= 8 else "B"
+    else:
+        grade = "C"
+
+    reasons = []
+    warnings = []
+    if side == 1:
+        reasons.append(f"LONG L_vol_break: regime={long_regime} break={long_trigger} rvol={rvol:.2f} atr_rank={atr_rank:.2f}")
+        if not long_regime:
+            warnings.append("السعر تحت EMA200 — لا شراء")
+        if not long_trigger:
+            warnings.append("لا اختراق أعلى قمة 20 شمعة 4H")
+        if not long_vol:
+            warnings.append("الحجم < 1.5× المتوسط — اختراق ضعيف")
+        if not long_vol_filter:
+            warnings.append(f"تقلب منخفض (atr_rank={atr_rank:.2f} < 0.30)")
+    else:
+        reasons.append(f"SHORT S_keltner: regime={short_regime} kc_break={short_trigger} atr_rank={atr_rank:.2f}")
+        if not short_regime:
+            warnings.append("ترند هابط غير مؤكد (EMA50/EMA200)")
+        if not short_trigger:
+            warnings.append("لا كسر قناة كيلتنر السفلية")
+        if not short_vol_filter:
+            warnings.append(f"تقلب منخفض للبيع (atr_rank={atr_rank:.2f} < 0.50)")
+
+    if not opportunity:
+        warnings.append("ليست فرصة مؤكدة (درجة C): رادار مراقبة فقط")
+    if not confirm_1h and opportunity:
+        warnings.append("تأكيد 1H ضعيف — راقب الدخول")
+
+    lv = v10_levels(price, side, atr4, None, prm)
+    strategy_name = "L_vol_break" if side == 1 and opportunity else (
+        "S_keltner" if side == -1 and opportunity else "Ryma v11 Dual (radar)")
+    setup = "L_vol_break 4H" if side == 1 else "S_keltner 4H"
+
+    return {
+        "side": side,
+        "grade": grade,
+        "score": score,
+        "opportunity": opportunity,
+        "reasons": reasons,
+        "warnings": warnings,
+        "factors": {
+            "regime_4h": "bullish" if close > ema200 else "bearish",
+            "long_ok": long_ok,
+            "short_ok": short_ok,
+            "confirm_1h": bool(confirm_1h),
+            "adx_4h": round(adx4, 2),
+            "rvol_4h": round(rvol, 2),
+            "atr_rank": round(atr_rank, 3),
+            "stop_k": lv["stop_k"],
+            "trail_k": lv["trail_k"],
+        },
+        "atr": atr4,
+        "atr_1h": None,
+        "lv": lv,
+        "forced": not opportunity,
+        "strategy": strategy_name,
+        "confidence": None,
+        "confidence_type": "not_calibrated",
+        "setup": setup,
+        "invalidation": "إغلاق 4H خلف مستوى الوقف أو كسر التريل",
+    }
 
 
 def _ryma_ai_decision(sym, df, df_1h, df_15m, price, deriv, ai_context):
-    """ONE decision engine for everything (live scan, radars, golden, spot, backtest): Ryma v10.
-    No second strategy, no hidden fallback, no remote model."""
-    if df is None or len(df)<60 or not np.isfinite(float(price)) or float(price)<=0: raise NoData(sym)
-    return _ryma_v10_hybrid_decision(sym,df_1h,df_15m,float(price),ai_context)
+    """ONE decision engine: Ryma v11 Dual Systems (L_vol_break + S_keltner on 4H)."""
+    if df is None or len(df) < 60 or not np.isfinite(float(price)) or float(price) <= 0:
+        raise NoData(sym)
+    return _ryma_v10_hybrid_decision(sym, df_1h, df_15m, float(price), ai_context)
 
 
 
 def analyze(sym):
-    """Live analysis = the v10 engine evaluated AS-OF the last closed 15m candle (exactly what /bt replays).
-    4H and 1H frames are clipped to candles already closed at that moment; entry price = that 15m close."""
+    """Live analysis = Ryma v11 Dual Systems evaluated on the last closed 4H bar.
+    Long = L_vol_break, Short = S_keltner. Lower TFs (1H/15M) used only for grade/context.
+    Entry price = last available futures close (15m for timing reference)."""
     tf="1h"
     df_raw=get_candles(sym,tf,450)
     degraded=bool(df_raw.attrs.get("degraded")); source=df_raw.attrs.get("source","unknown")
-    df_15m=get_candles(sym,"15m",220,ttl=120,min_bars=80)          # mandatory: it is the trigger timeframe
-    df_4h=get_candles(sym,"4h",260,ttl=180,min_bars=100)           # mandatory: it is the regime timeframe
+    df_15m=get_candles(sym,"15m",220,ttl=120,min_bars=80)
+    df_4h=get_candles(sym,"4h",260,ttl=180,min_bars=100)           # primary signal timeframe
     required_frames={"1h":df_raw,"15m":df_15m,"4h":df_4h}
     frame_sources={tf:frame.attrs.get("source","unknown") for tf,frame in required_frames.items()}
     def _futures_venue(src):
@@ -1874,7 +2021,7 @@ def analyze(sym):
         except Exception as ex: log.debug("pattern context %s/%s: %s",sym,pat_tf,ex)
     warnings=list(decision.get("warnings") or [])
     if degraded: warnings.append("مصدر الشموع بديل؛ تحقق من تطابق السعر مع منصة تنفيذك.")
-    warnings.append("القرار من محرك Ryma v10 (قواعد 4H+1H+15M) وليس نموذج تعلّم آلي؛ احتمالات ML المعروضة للمعلومات فقط.")
+    warnings.append("القرار من محرك Ryma v11 (نظامان مستقلان: L_vol_break للصعود و S_keltner للهبوط على 4H). ليس نصيحة مالية.")
     opp=bool(decision.get("opportunity"))
     return dict(sym=sym,tf=tf,exec_tf=V10_EXEC_TF,timeframe_stack=["4h","1h","15m"],df=df,side=side,strategy=decision["strategy"],
       rank={"A":2,"B":1,"C":0}.get(grade,0),grade=grade,setup=decision.get("setup",decision["strategy"]),
@@ -1904,7 +2051,7 @@ def scan_sync(symbols,workers=SCAN_WORKERS):
 
 def _is_shadow(p): return bool(p.get("shadow")) or p.get("setup")=="RADAR"
 
-MAX_HOLD_BARS_BY_TF = {"15m":V10_MAX_HOLD_BARS, "30m":96, "1h":48, "4h":12, "1d":2}
+MAX_HOLD_BARS_BY_TF = {"15m":672, "30m":336, "1h":168, "4h":V10_MAX_HOLD_BARS, "1d":7}
 
 def max_hold_bars(tf, requested=None):
     """Return a hard-capped holding period: never more than MAX_HOLD_HOURS wall-clock hours."""
@@ -1918,14 +2065,18 @@ def max_hold_bars(tf, requested=None):
 def new_trade(sym,tf,side,lv,bar_t,grade,setup,size_pct=0.05,shadow=False,max_hold=None):
     created_ms=int(time.time()*1000)
     hold=max_hold_bars(tf,max_hold)
-    expiry_ms=created_ms+min(hold*TF_MS.get(tf,TF_MS["15m"]),MAX_HOLD_HOURS*60*60*1000)
+    expiry_ms=created_ms+min(hold*TF_MS.get(tf,TF_MS.get("4h",14_400_000)),MAX_HOLD_HOURS*60*60*1000)
+    # side-specific trail from research: long 5.0×ATR, short 4.0×ATR
+    trail_k = float(lv.get("trail_k") or (5.0 if side == 1 else 4.0))
+    stop_k = float(lv.get("stop_k") or (4.0 if side == 1 else 3.0))
     return dict(id=f"{sym}-{tf}-{bar_t}"+("-S" if shadow else ""),coin=sym,tf=tf,side=side,grade=grade,setup=setup,
                 entry=lv["entry"],sl=lv["sl"],original_sl=lv["sl"],risk=lv["risk"],shadow=bool(shadow),
                 size_pct=size_pct,tps=[dict(t) for t in lv["tps"]],state="open",
                 wait=0,fill=lv["entry"],ext=lv["entry"],last_mark=None,remaining=1.0,realized=0.0,
                 bars=0,be=False,trail_on=False,mfe=0.0,mae=0.0,max_hold=hold,
+                trail_k=trail_k,stop_k=stop_k,
                 created=created_ms,opened=created_ms,expires_at=expiry_ms,
-                closed=None,next_t=int(bar_t)+TF_MS[tf],R=None,result=None)
+                closed=None,next_t=int(bar_t)+TF_MS.get(tf,TF_MS.get("4h",14_400_000)),R=None,result=None)
 
 def _tighten(side,cur,new): return max(cur,new) if side==1 else min(cur,new)
 
@@ -1933,7 +2084,7 @@ def trade_cost_r(p):
     """Round-trip fees + slippage + funding estimate, in R. Same formula for live trades and /bt."""
     fill=float(p.get("fill") or p.get("entry") or 0.0); risk=float(p.get("risk") or 0.0)
     if fill<=0 or risk<=0: return 0.0
-    hours=min(float(MAX_HOLD_HOURS),max(0,int(p.get("bars",0)))*TF_MS.get(p.get("tf"),TF_MS["15m"])/3_600_000)
+    hours=min(float(MAX_HOLD_HOURS),max(0,int(p.get("bars",0)))*TF_MS.get(p.get("tf"),TF_MS.get("4h",14_400_000))/3_600_000)
     return (2*(FEE+SLIP)+FUNDING_8H*hours/8.0)*fill/risk
 
 def _finish(p,ev,kind):
@@ -1947,42 +2098,79 @@ def close_at(p,price,kind,ev=None):
     ev.append(dict(kind=kind,px=price)); return _finish(p,ev,kind)
 
 def trade_step(p,o,h,l,c,atr):
-    """One closed bar of trade management. Used by the live tracker AND by /bt (identical behaviour).
-    Order on every bar: stop first (conservative) -> targets -> break-even -> trailing -> time stop."""
-    ev,s=[],p["side"]
-    if p["state"] not in ("pending","open"): return ev
-    p["bars"]+=1; fill,risk=p["fill"],p["risk"]
-    p["last_mark"]=float(c)
-    fav,adv=(h,l) if s==1 else (l,h)
-    p["mfe"]=max(p["mfe"],s*(fav-fill)/risk); p["mae"]=max(p["mae"],s*(fill-adv)/risk)
-    if (s==1 and l<=p["sl"]) or (s==-1 and h>=p["sl"]):
-        kind="TRAIL" if p["trail_on"] else ("BE" if p["be"] else "SL")
-        stop_px=min(o,p["sl"]) if s==1 else max(o,p["sl"])      # a gap through the stop fills at the open
-        return close_at(p,stop_px,kind,ev)
-    for j,tp in enumerate(p["tps"]):
-        if tp["hit"]: continue
-        if not ((s==1 and h>=tp["px"]) or (s==-1 and l<=tp["px"])): break
-        tp["hit"]=True
-        p["realized"]+=tp["frac"]*s*(tp["px"]-fill)/risk
-        p["remaining"]-=tp["frac"]
-        ev.append(dict(kind="TP",j=j+1,px=tp["px"],pct=tp["pct"]))
-    if p["remaining"]<=1e-9: return _finish(p,ev,"TP")
-    if p["tps"][0]["hit"] and not p["be"]:
-        p["sl"]=_tighten(s,p["sl"],fill+s*BE_OFFSET_R*risk); p["be"]=True
-        ev.append(dict(kind="BE_MOVED",px=p["sl"]))
-    p["ext"]=max(p["ext"],h) if s==1 else min(p["ext"],l)
-    if sum(t["hit"] for t in p["tps"])>=2:
-        p["trail_on"]=True
-        if atr and atr>0: p["sl"]=_tighten(s,p["sl"],p["ext"]-s*TRAIL_ATR*atr)
-    # Conservative same-candle handling: if TP1/TP2 moves the stop and that NEW
-    # stop is also inside this candle's range, assume target first then stop.
-    # OHLC cannot reveal the intrabar path; ignoring this touch would be optimistic.
-    if (s==1 and l<=p["sl"]) or (s==-1 and h>=p["sl"]):
-        kind="TRAIL" if p["trail_on"] else ("BE" if p["be"] else "SL")
-        return close_at(p,float(p["sl"]),kind,ev)
-    # Bar-count stop is capped at MAX_HOLD_HOURS for every timeframe.
-    tf_hold=max_hold_bars(p.get("tf"),p.get("max_hold"))
-    if p["bars"]>=tf_hold: return close_at(p,c,"TIME",ev)
+    """One closed bar of trade management — research-aligned trailing primary exit.
+
+    Order per bar (conservative):
+      1) Initial / current stop hit  → exit (SL or TRAIL)
+      2) Optional partial TPs (scale-out only; do not change primary path)
+      3) Update extreme (highest high / lowest low since entry)
+      4) Activate trail early (≥0.5R MFE) and ratchet stop with side-specific k
+         Long:  stop = max(stop, extreme − trail_k × ATR)
+         Short: stop = min(stop, extreme + trail_k × ATR)
+      5) Time stop (MAX_HOLD_HOURS)
+
+    Same function is used by the live tracker and by /bt.
+    """
+    ev, s = [], p["side"]
+    if p["state"] not in ("pending", "open"):
+        return ev
+    p["bars"] += 1
+    fill, risk = p["fill"], p["risk"]
+    p["last_mark"] = float(c)
+    fav, adv = (h, l) if s == 1 else (l, h)
+    p["mfe"] = max(p["mfe"], s * (fav - fill) / risk)
+    p["mae"] = max(p["mae"], s * (fill - adv) / risk)
+
+    # 1) Stop hit first (pessimistic)
+    if (s == 1 and l <= p["sl"]) or (s == -1 and h >= p["sl"]):
+        kind = "TRAIL" if p.get("trail_on") else ("BE" if p.get("be") else "SL")
+        stop_px = min(o, p["sl"]) if s == 1 else max(o, p["sl"])  # gap → fill at open
+        return close_at(p, stop_px, kind, ev)
+
+    # 2) Optional partial TPs (informational scale-out; remaining stays on trail)
+    for j, tp in enumerate(p["tps"]):
+        if tp.get("hit"):
+            continue
+        if not ((s == 1 and h >= tp["px"]) or (s == -1 and l <= tp["px"])):
+            break
+        tp["hit"] = True
+        p["realized"] += tp["frac"] * s * (tp["px"] - fill) / risk
+        p["remaining"] -= tp["frac"]
+        ev.append(dict(kind="TP", j=j + 1, px=tp["px"], pct=tp["pct"]))
+    if p["remaining"] <= 1e-9:
+        return _finish(p, ev, "TP")
+
+    # Soft BE once TP1 is touched (lock a tiny buffer; trail still primary)
+    if p["tps"] and p["tps"][0].get("hit") and not p.get("be"):
+        p["sl"] = _tighten(s, p["sl"], fill + s * BE_OFFSET_R * risk)
+        p["be"] = True
+        ev.append(dict(kind="BE_MOVED", px=p["sl"]))
+
+    # 3) Update extreme since entry
+    p["ext"] = max(p["ext"], h) if s == 1 else min(p["ext"], l)
+
+    # 4) Research-style trail: activate as soon as trade is ≥0.5R in favour
+    #    (or after TP1). Side-specific distance from extreme.
+    trail_k = float(p.get("trail_k") or (5.0 if s == 1 else 4.0))
+    if atr and atr > 0 and p["mfe"] >= 0.5:
+        if not p.get("trail_on"):
+            p["trail_on"] = True
+            ev.append(dict(kind="TRAIL_ON", px=p["sl"], k=trail_k))
+        new_trail = p["ext"] - s * trail_k * atr
+        tightened = _tighten(s, p["sl"], new_trail)
+        if tightened != p["sl"]:
+            p["sl"] = tightened
+            ev.append(dict(kind="TRAIL_MOVE", px=p["sl"]))
+
+    # Same-bar re-check after trail/BE move (conservative)
+    if (s == 1 and l <= p["sl"]) or (s == -1 and h >= p["sl"]):
+        kind = "TRAIL" if p.get("trail_on") else ("BE" if p.get("be") else "SL")
+        return close_at(p, float(p["sl"]), kind, ev)
+
+    # 5) Time stop
+    tf_hold = max_hold_bars(p.get("tf"), p.get("max_hold"))
+    if p["bars"] >= tf_hold:
+        return close_at(p, c, "TIME", ev)
     return ev
 
 def fmt(x):
@@ -2269,7 +2457,7 @@ def _format_daily_card(res,side_label,change,volume):
 
 
 def golden_score(sym,debug=False,relaxed=False):
-    """Golden = a CONFIRMED v10 opportunity. Strict: grade A. Relaxed: grade B. Unconfirmed (C) is never golden."""
+    """Golden = a CONFIRMED v11 Dual opportunity. Strict: grade A. Relaxed: grade B. Unconfirmed (C) is never golden."""
     try:
         res=get_analysis(sym)
         if not res or not res.get("lv") or not res.get("opportunity"): return None
@@ -2453,15 +2641,20 @@ def _time_ticks(ax,df,n_ticks=7):
     ax.set_xticks(idx)
     ax.set_xticklabels([ts.iloc[i].strftime(fmt_) for i in idx],fontsize=9)
 def _right_labels(ax,levels,n,ylo,yhi,fs=9):
+    """Price tags placed to the RIGHT of the axes so they never sit on the tick labels."""
     gap=(yhi-ylo)*0.042
     items=sorted([dict(y=px,text=f"{name}  {fmt(px)}",col=col) for name,px,col,_ls in levels],key=lambda z:z["y"])
     for i in range(1,len(items)):
         if items[i]["y"]-items[i-1]["y"]<gap: items[i]["y"]=items[i-1]["y"]+gap
     for it in items:
-        ax.text(n+0.8,it["y"]," "+it["text"]+" ",color="white",fontsize=fs,fontweight="bold",
-                va="center",ha="left",clip_on=False,zorder=9,
+        # axes-fraction x so the tag sits OUTSIDE the plot, right of the tick labels
+        ax.text(1.10,it["y"]," "+it["text"]+" ",transform=ax.get_yaxis_transform(),
+                color="white",fontsize=fs,fontweight="bold",va="center",ha="left",
+                clip_on=False,zorder=9,
                 bbox=dict(boxstyle="round,pad=0.3",fc=it["col"],ec="none"))
-def _x_index(t_arr,t_ms): return float(np.clip(np.searchsorted(t_arr,t_ms),0,len(t_arr)-1))
+def _x_index(t_arr,t_ms):
+    """Map a timestamp to a chart x-position, clamped to the visible window."""
+    return float(np.clip(np.searchsorted(t_arr,t_ms),0,len(t_arr)-1))
 
 # ======================= شارت TradingView الاحترافي (نماذج + خطوط مرسومة) =======================
 TV_BARS=120
@@ -2765,8 +2958,8 @@ def render_chart(res,tier="free",published=False):
     n=len(df); x=np.arange(n)
     bg,fg,grid="#ffffff","#0f172a","#e2e8f0"
     fig=_new_fig(12,8.2,bg)
-    ax=fig.add_axes([0.065,0.36,0.80,0.54])
-    axr=fig.add_axes([0.065,0.10,0.80,0.17],sharex=ax)
+    ax=fig.add_axes([0.065,0.36,0.72,0.54])
+    axr=fig.add_axes([0.065,0.10,0.72,0.17],sharex=ax)
     close=df["close"].values.astype(float)
     ax.fill_between(x,df["bb_lo"].values,df["bb_up"].values,color="#1e88e5",alpha=0.07,lw=0,zorder=1)
     ax.plot(x,df["bb_up"],color="#1e88e5",lw=1.0,ls="--",alpha=0.6,zorder=2)
@@ -2811,21 +3004,39 @@ def render_pattern_chart(res, tier="free"):
     n=len(df); t_arr=df["t"].values.astype("int64")
     bg,fg,grid="#131722","#d1d4dc","#1e222d"
     fig=_new_fig(12,8,bg)
-    ax=fig.add_axes([0.065,0.10,0.80,0.80])
+    ax=fig.add_axes([0.065,0.10,0.72,0.80])
     _draw_candles(ax,df,"#26a69a","#ef5350")
     
     sr_high = res.get("sr_high", [])
     sr_low = res.get("sr_low", [])
     for lvl in sr_high:
         ax.axhline(lvl, color="#ef5350", lw=1.5, ls="--", alpha=0.7, zorder=4)
-        ax.text(n+1, lvl, f" RES {fmt(lvl)}", color="#ef5350", va="center", fontsize=9, fontweight="bold")
+        ax.text(0.006, lvl, f" RES {fmt(lvl)} ", transform=ax.get_yaxis_transform(), color="#ef5350", va="bottom", ha="left", fontsize=9, fontweight="bold", zorder=6)
     for lvl in sr_low:
         ax.axhline(lvl, color="#2962ff", lw=1.5, ls="--", alpha=0.7, zorder=4)
-        ax.text(n+1, lvl, f" SUP {fmt(lvl)}", color="#2962ff", va="center", fontsize=9, fontweight="bold")
+        ax.text(0.006, lvl, f" SUP {fmt(lvl)} ", transform=ax.get_yaxis_transform(), color="#2962ff", va="top", ha="left", fontsize=9, fontweight="bold", zorder=6)
 
     col_map={"bullish":"#22c55e","bearish":"#facc15","neck":"#facc15","neutral":"#facc15"}
     ys=[float(df["low"].min()),float(df["high"].max())]
     pats=res.get("patterns",[])
+    # Patterns come from 1D/4H/1H. Their pivots can sit far outside this chart's
+    # window (e.g. a 1D neckline 25% above price) which used to stretch the y-axis
+    # and squash the candles into a thin band. Keep only geometry that is visible here.
+    _band_lo=float(df["low"].min()); _band_hi=float(df["high"].max())
+    _pad=(_band_hi-_band_lo)*0.6 or _band_hi*0.02
+    _vis_lo,_vis_hi=_band_lo-_pad,_band_hi+_pad
+    def _in_band(v):
+        try: return _vis_lo<=float(v)<=_vis_hi
+        except Exception: return False
+    _keep=[]
+    for _p in pats:
+        _vals=[]
+        for _s in (_p.get("segments") or []):
+            _vals += [_s.get("p1"),_s.get("p2")]
+        for _m in (_p.get("marks") or []):
+            _vals.append(_m.get("p"))
+        if _vals and all(_in_band(v) for v in _vals if v is not None): _keep.append(_p)
+    pats=_keep
     
     for p in pats:
         pname = p.get('name', '')
@@ -3223,7 +3434,7 @@ def can_track(res):
 
 def track_signal(res,shadow=False):
     sz=RISK_SIZE.get(res["grade"],0.02)
-    tf=res.get("exec_tf") or res["tf"]          # v10 trades are managed on 15m bars
+    tf=res.get("exec_tf") or res["tf"]          # v11 dual systems managed primarily on 4h bars
     p=new_trade(res["sym"],tf,res["side"],res["lv"],res["bar_t"],res["grade"],"RADAR" if shadow else res["setup"],
                 size_pct=sz,shadow=shadow)
     p["source"]=normalize_futures_source(res.get("source","binance_fut"))
@@ -3312,8 +3523,9 @@ def caption_free_ar(res):
     lv=res["lv"]; sym=res["sym"]; side=res["side"]; grade=res.get("grade","C")
     cl=coin_link(sym,res.get("source","binance_fut"))
     word="شراء (LONG)" if side==1 else "بيع (SHORT)"
+    trail_k = (lv.get("trail_k") or (5.0 if side == 1 else 4.0))
     lines=[f"{'🟢' if side==1 else '🔴'} <b>{word}</b> · <a href='{cl}'>#{sym}/USDT</a> 👆",
-           f"{TIER_LABEL.get(grade,grade)} · ⏱ المدة: حتى {MAX_HOLD_HOURS} ساعة","━━━━━━━━━━━━━━",
+           f"{TIER_LABEL.get(grade,grade)} · ⏱ حتى {MAX_HOLD_HOURS} ساعة","━━━━━━━━━━━━━━",
            f"💵 الدخول: <code>{fmt(lv['entry'])}</code>",f"🛑 وقف الخسارة: <code>{fmt(lv['sl'])}</code>"]
     for i,tp in enumerate(lv["tps"][:FREE_TP_COUNT],1): lines.append(f"🎯 الهدف {i}: <code>{fmt(tp['px'])}</code>")
     lines.append("━━━━━━━━━━━━━━")
@@ -3321,8 +3533,8 @@ def caption_free_ar(res):
     lines.append(f"📡 {display_source(res.get('source','binance_fut'))}")
     if grade=="C":
         lines+=["","⚠️ <b>مخاطرة أعلى:</b> تأكيد Ryma ضعيف — استخدم نصف حجمك المعتاد أو أقل والتزم بالوقف."]
-    lines+=["","🔄 بعد تحقق الهدف الأول يُنقل الوقف قرب الدخول. نتابع الصفقة هنا حتى نهايتها (ربحًا أو خسارة).",
-            "","💎 <b>VIP</b>: صفقات A القوية + الهدف الرابع + شارتات بنماذج فنية + متابعة لحظية — للاشتراك تواصل معنا 👇",
+    lines+=["",f"🔄 تريل حي {trail_k:g}×ATR بعد 0.5R · الأهداف اختيارية · نتابع حتى النهاية",
+            "","💎 <b>VIP</b>: صفقات A القوية + الهدف الرابع + شارتات + متابعة لحظية — للاشتراك تواصل معنا 👇",
             RISK_WARNING_AR,f"👤 {BRAND}"]
     return "\n".join(lines)
 
@@ -3336,8 +3548,11 @@ def caption_vip_ar(res):
            f"💵 الدخول: <code>{fmt(lv['entry'])}</code>",f"🛑 وقف الخسارة: <code>{fmt(lv['sl'])}</code>"]
     for i,tp in enumerate(lv["tps"][:VIP_TP_COUNT],1):
         lines.append(f"{'🎯' if i<=2 else '🏆'} الهدف {i}: <code>{fmt(tp['px'])}</code>")
-    lines+=["",f"⏱ المدة: حتى {MAX_HOLD_HOURS} ساعة",
-            "🔄 الإدارة: بعد الهدف 1 → الوقف قرب الدخول · بعد الهدف 2 → وقف متحرك"]
+    trail_k = (lv.get("trail_k") or (5.0 if side == 1 else 4.0))
+    stop_k = (lv.get("stop_k") or (4.0 if side == 1 else 3.0))
+    lines+=["",f"⏱ المدة: حتى {MAX_HOLD_HOURS} ساعة (~{MAX_HOLD_HOURS//24} أيام)",
+            f"🔄 الإدارة: وقف أولي {stop_k:g}×ATR · تريل حي {trail_k:g}×ATR من القمة/القاع بعد 0.5R",
+            "📌 الأهداف جزئية اختيارية — الخروج الأساسي بالتريل"]
     lines+=[""]+_ts_lines(res)
     why=[str(x) for x in (res.get("reasons") or [])[:3]]
     if why: lines+=["","🧭 <b>سبب الفرصة:</b>"]+[f"• {x}" for x in why]
@@ -6944,18 +7159,33 @@ async def on_text(update,ctx):
                 await update.message.reply_text("⏳ لا توجد صفقة حالياً لهذه العملة، فلا حساب مخاطر." if lang!="en" else "⏳ No active setup for this coin, so no risk calc."); return
             entry=res['lv']['entry']; sl=res['lv']['sl']
             risk_amount=cap*(risk_pct/100); price_diff=abs(entry-sl)
+            if price_diff<=0:
+                await update.message.reply_text("⚠️ مسافة الوقف غير صالحة."); return
             position_size=risk_amount/price_diff; position_value=position_size*entry
             leverage=position_value/cap if cap>0 else 0
+            # Cap leverage at USER_MAX_LEVERAGE (10–20× preference)
+            if leverage > USER_MAX_LEVERAGE:
+                position_value = cap * USER_MAX_LEVERAGE
+                position_size = position_value / entry
+                risk_amount = position_size * price_diff
+                leverage = USER_MAX_LEVERAGE
+                note_ar = f"\n⚠️ تم تخفيض الحجم ليتوافق مع سقف الرافعة {USER_MAX_LEVERAGE}×"
+                note_en = f"\n⚠️ Size reduced to respect {USER_MAX_LEVERAGE}× leverage cap"
+            else:
+                note_ar = note_en = ""
+            alloc = position_value / cap * 100 if cap > 0 else 0
             if lang=="en":
                 msg=(f"🧮 <b>Risk Management Result for {sym}:</b>\n\n💰 Capital: ${cap}\n"
                     f"🛑 Risk ({risk_pct}%): ${risk_amount:.2f}\n➡️ Position Size: {position_size:.4f}\n"
-                    f"💵 Position Value: ${position_value:.2f}\n\n⚙️ <b>Suggested Leverage:</b> {leverage:.1f}x\n"
-                    f"<i>(Always use Isolated margin)</i>")
+                    f"💵 Position Value: ${position_value:.2f} ({alloc:.0f}% of capital)\n\n"
+                    f"⚙️ <b>Suggested Leverage:</b> {leverage:.1f}x (cap 10–20×)\n"
+                    f"<i>(Always use Isolated margin)</i>{note_en}")
             else:
                 msg=(f"🧮 <b>نتيجة إدارة المخاطر لـ {sym}:</b>\n\n💰 رأس المال: ${cap}\n"
                     f"🛑 المخاطرة ({risk_pct}%): ${risk_amount:.2f}\n➡️ حجم العقد: {position_size:.4f}\n"
-                    f"💵 قيمة الصفقة: ${position_value:.2f}\n\n⚙️ <b>الرافعة المقترحة:</b> {leverage:.1f}x\n"
-                    f"<i>(استخدم دائماً العزل Isolated)</i>")
+                    f"💵 قيمة الصفقة: ${position_value:.2f} ({alloc:.0f}% من رأس المال)\n\n"
+                    f"⚙️ <b>الرافعة المقترحة:</b> {leverage:.1f}x (حد أقصى 10–20×)\n"
+                    f"<i>(استخدم دائماً العزل Isolated)</i>{note_ar}")
             await update.message.reply_text(msg,parse_mode=ParseMode.HTML)
         except Exception:
             await update.message.reply_text("⚠️ Invalid format (1000 2)" if lang=="en" else "⚠️ صيغة خاطئة (مثال: 1000 2)")
@@ -7391,7 +7621,7 @@ async def post_init(app):
         asyncio.create_task(morning_brief_loop(app)),
         asyncio.create_task(shadow_loop(app))]
     log.info("version %s",BOT_VERSION)
-    log.info("Ryma v10 Hybrid RC7.0 | max_open=%d | golden=%ds | engine=%s/%s | multi=%s | points=%d→VIP%d | SL≤3%% hard",
+    log.info("Ryma v11 Dual Systems | max_open=%d | golden=%ds | engine=%s/%s | multi=%s | points=%d→VIP%d | long_stop=4ATR short_stop=3ATR",
              MAX_OPEN,CYCLE_GOLDEN,RYMA_AI_PROVIDER,RYMA_AI_MODEL,is_multi_exchange(),
              VIP_THRESHOLD,VIP_REWARD_DAYS)
 
