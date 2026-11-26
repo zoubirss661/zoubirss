@@ -230,7 +230,7 @@ BE_OFFSET_R=0.05; TRAIL_ATR=5.0; MAX_HOLD_HOURS=168; MAX_HOLD=42  # 4H systems: 
 # Systems are INDEPENDENT: different rules, different stops, different trails.
 V10_RR=(1.0,1.7,2.6,3.8); V10_FRACS=(0.35,0.30,0.20,0.15)      # optional partial TPs in R (trail is primary exit)
 # Long: stop 4.0×ATR(4H), trail 5.0×ATR | Short: stop 3.0×ATR(4H), trail 4.0×ATR
-V10_ATR_MULT=4.0; V10_RISK_MIN_PCT=0.008; V10_RISK_MAX_PCT=0.06   # wider stops for 4H systems; clamp 0.8%..6%
+V10_ATR_MULT=4.0; V10_RISK_MIN_PCT=0.015; V10_RISK_MAX_PCT=0.025   # SL always 1.5%..2.5% of price (user)
 V10_EXEC_TF="4h"; V10_MAX_HOLD_BARS=42                           # ~7 days on 4H (research avg hold ~168h long / 124h short)
 FUNDING_8H=0.0001                                                # funding estimate charged per 8h held (live + /bt)
 ALLOW_C_POSTS=_e("ALLOW_C_POSTS","0")=="1"                      # grade C = radar only: never published unless enabled
@@ -1744,17 +1744,36 @@ def _ai_usage_write(state):
 
 
 def v10_levels(price,side,atr,atr_1h=None,params=None):
-    """Stop/targets for the dual systems. Primary exit is trailing stop; TPs are optional partials.
-    Long uses 4.0×ATR stop / 5.0×ATR trail; Short uses 3.0×ATR stop / 4.0×ATR trail (research)."""
-    prm=params or v10_params()
-    price=float(price); side=int(side)
-    atr=float(atr) if atr is not None and np.isfinite(atr) and float(atr)>0 else price*0.01
-    # side-specific stop multiplier from research
-    stop_k = float(prm.get("long_stop_k",4.0)) if side==1 else float(prm.get("short_stop_k",3.0))
-    trail_k = float(prm.get("long_trail_k",5.0)) if side==1 else float(prm.get("short_trail_k",4.0))
-    risk = max(atr * stop_k, price * V10_RISK_MIN_PCT)
-    risk = min(risk, price * V10_RISK_MAX_PCT)
-    rr = V10_RR_SETS[prm.get("rr","base")]
+    """Fixed % targets + ATR-based stop clamped to 1.5%–2.5%.
+
+    Targets from entry (user request):
+      TP1 2.5% · TP2 4.5% · TP3 7% · TP4 10%
+    Stop: ATR × side k, hard-clamped between 1.5% and 2.5% of price.
+    Trail remains live management after 0.5R.
+    """
+    prm = params or v10_params()
+    price = float(price)
+    side = int(side)
+    atr = float(atr) if atr is not None and np.isfinite(atr) and float(atr) > 0 else price * 0.01
+    stop_k = float(prm.get("long_stop_k", 4.0)) if side == 1 else float(prm.get("short_stop_k", 3.0))
+    trail_k = float(prm.get("long_trail_k", 5.0)) if side == 1 else float(prm.get("short_trail_k", 4.0))
+
+    # Stop distance: ATR-based, always between 1.5% and 2.5% of price
+    SL_MIN_PCT, SL_MAX_PCT = 0.015, 0.025
+    risk = atr * stop_k
+    risk = max(price * SL_MIN_PCT, min(price * SL_MAX_PCT, risk))
+
+    # Fixed percentage targets
+    tp_pcts = (0.025, 0.045, 0.07, 0.10)  # 2.5%, 4.5%, 7%, 10%
+    fracs = (0.30, 0.25, 0.25, 0.20)
+    tps = [{
+        "px": price + side * price * pct,
+        "pct": round(pct * 100, 2),
+        "frac": frac,
+        "hit": False,
+        "src": "V11_FIXED_PCT",
+    } for pct, frac in zip(tp_pcts, fracs)]
+
     return {
         "entry": price,
         "sl": price - side * risk,
@@ -1762,9 +1781,7 @@ def v10_levels(price,side,atr,atr_1h=None,params=None):
         "atr": atr,
         "stop_k": stop_k,
         "trail_k": trail_k,
-        "tps": [{"px": price + side * risk * r, "pct": round(100 * risk * r / price, 3),
-                 "frac": f, "hit": False, "src": "V11_DUAL"}
-                for r, f in zip(rr, V10_FRACS)],
+        "tps": tps,
     }
 
 
@@ -3525,41 +3542,65 @@ def caption_free_ar(res):
     word="شراء (LONG)" if side==1 else "بيع (SHORT)"
     trail_k = (lv.get("trail_k") or (5.0 if side == 1 else 4.0))
     lines=[f"{'🟢' if side==1 else '🔴'} <b>{word}</b> · <a href='{cl}'>#{sym}/USDT</a> 👆",
-           f"{TIER_LABEL.get(grade,grade)} · ⏱ حتى {MAX_HOLD_HOURS} ساعة","━━━━━━━━━━━━━━",
-           f"💵 الدخول: <code>{fmt(lv['entry'])}</code>",f"🛑 وقف الخسارة: <code>{fmt(lv['sl'])}</code>"]
-    for i,tp in enumerate(lv["tps"][:FREE_TP_COUNT],1): lines.append(f"🎯 الهدف {i}: <code>{fmt(tp['px'])}</code>")
-    lines.append("━━━━━━━━━━━━━━")
-    lines+=_ts_lines(res)
+           f"{TIER_LABEL.get(grade,grade)}","━━━━━━━━━━━━━━"]
+    if grade == "C":
+        lines += [
+            f"👁 سعر المراقبة: <code>{fmt(lv['entry'])}</code>",
+            f"🛑 إبطال الفكرة: <code>{fmt(lv['sl'])}</code>",
+            "━━━━━━━━━━━━━━",
+            "👁 <b>مراقبة فقط — ليست إشارة دخول</b>",
+            "ادخل فقط بعد تأكيد إشارة 4H (اختراق حجم للصعود أو كسر كيلتنر للهبوط).",
+        ]
+    else:
+        lines += [f"💵 الدخول: <code>{fmt(lv['entry'])}</code>", f"🛑 وقف الخسارة: <code>{fmt(lv['sl'])}</code>"]
+        for i, tp in enumerate(lv["tps"][:FREE_TP_COUNT], 1):
+            lines.append(f"🎯 هدف {i}: <code>{fmt(tp['px'])}</code> ({tp.get('pct', 0):.1f}%)")
+        lines.append("━━━━━━━━━━━━━━")
+        lines.append(f"🔄 تريل حي {trail_k:g}×ATR بعد 0.5R · الأهداف اختيارية")
+    lines += _ts_lines(res)
     lines.append(f"📡 {display_source(res.get('source','binance_fut'))}")
-    if grade=="C":
-        lines+=["","⚠️ <b>مخاطرة أعلى:</b> تأكيد Ryma ضعيف — استخدم نصف حجمك المعتاد أو أقل والتزم بالوقف."]
-    lines+=["",f"🔄 تريل حي {trail_k:g}×ATR بعد 0.5R · الأهداف اختيارية · نتابع حتى النهاية",
-            "","💎 <b>VIP</b>: صفقات A القوية + الهدف الرابع + شارتات + متابعة لحظية — للاشتراك تواصل معنا 👇",
-            RISK_WARNING_AR,f"👤 {BRAND}"]
+    lines += ["", "💎 <b>VIP</b>: صفقات A/B المؤكدة + شارتات + متابعة — للاشتراك تواصل معنا 👇",
+              RISK_WARNING_AR, f"👤 {BRAND}"]
     return "\n".join(lines)
 
 def caption_vip_ar(res):
     lv=res["lv"]; sym=res["sym"]; side=res["side"]; grade=res.get("grade","B")
     cl=coin_link(sym,res.get("source","binance_fut"))
     word="🟢 شراء (LONG)" if side==1 else "🔴 بيع (SHORT)"
-    lines=["╭━━━ 💎 RYMA VIP 💎 ━━━╮",f"┃ 🎯 {word}",f"┃ 📌 <a href='{cl}'>#{sym}/USDT</a> 👆",
-           f"┃ {TIER_LABEL.get(grade,grade)}",f"┃ 📡 {display_source(res.get('source','binance_fut'))}",
-           "╰━━━━━━━━━━━━━━━━━━━━━━━╯","",
-           f"💵 الدخول: <code>{fmt(lv['entry'])}</code>",f"🛑 وقف الخسارة: <code>{fmt(lv['sl'])}</code>"]
-    for i,tp in enumerate(lv["tps"][:VIP_TP_COUNT],1):
-        lines.append(f"{'🎯' if i<=2 else '🏆'} الهدف {i}: <code>{fmt(tp['px'])}</code>")
     trail_k = (lv.get("trail_k") or (5.0 if side == 1 else 4.0))
     stop_k = (lv.get("stop_k") or (4.0 if side == 1 else 3.0))
-    lines+=["",f"⏱ المدة: حتى {MAX_HOLD_HOURS} ساعة (~{MAX_HOLD_HOURS//24} أيام)",
-            f"🔄 الإدارة: وقف أولي {stop_k:g}×ATR · تريل حي {trail_k:g}×ATR من القمة/القاع بعد 0.5R",
-            "📌 الأهداف جزئية اختيارية — الخروج الأساسي بالتريل"]
-    lines+=[""]+_ts_lines(res)
-    why=[str(x) for x in (res.get("reasons") or [])[:3]]
-    if why: lines+=["","🧭 <b>سبب الفرصة:</b>"]+[f"• {x}" for x in why]
-    pats=res.get("patterns",[])
+    lines=["╭━━━ 💎 RYMA VIP 💎 ━━━╮",f"┃ 🎯 {word}",f"┃ 📌 <a href='{cl}'>#{sym}/USDT</a> 👆",
+           f"┃ {TIER_LABEL.get(grade,grade)}",f"┃ 📡 {display_source(res.get('source','binance_fut'))}",
+           "╰━━━━━━━━━━━━━━━━━━━━━━━╯",""]
+    if grade == "C":
+        lines += [
+            f"👁 مراقبة: <code>{fmt(lv['entry'])}</code>",
+            f"🛑 إبطال: <code>{fmt(lv['sl'])}</code>",
+            "","👁 <b>درجة C — ليست فرصة مؤكدة</b>",
+            "انتظر تأكيد نظام 4H قبل الدخول.",
+        ]
+    else:
+        lines += [
+            f"💵 الدخول: <code>{fmt(lv['entry'])}</code>",
+            f"🛑 وقف الخسارة: <code>{fmt(lv['sl'])}</code> ({stop_k:g}×ATR)",
+        ]
+        for i, tp in enumerate(lv["tps"][:VIP_TP_COUNT], 1):
+            lines.append(f"{'🎯' if i <= 2 else '🏆'} هدف {i}: <code>{fmt(tp['px'])}</code> ({tp.get('pct', 0):.1f}%)")
+        lines += [
+            "",
+            f"⏱ المدة: حتى {MAX_HOLD_HOURS} ساعة (~{MAX_HOLD_HOURS // 24} أيام)",
+            f"🔄 تريل حي {trail_k:g}×ATR بعد 0.5R — الخروج الأساسي بالتريل",
+            "📌 الأهداف أعلاه جزئية اختيارية فقط",
+        ]
+    lines += [""] + _ts_lines(res)
+    why = [str(x) for x in (res.get("reasons") or [])[:3]]
+    if why:
+        lines += ["", "🧭 <b>سبب الفرصة:</b>"] + [f"• {x}" for x in why]
+    pats = res.get("patterns", [])
     if pats:
-        lines.append("🕯 النموذج: "+" | ".join(f"{p['name']}{'['+p.get('tf','').upper()+']' if p.get('tf') else ''}" for p in pats[:2]))
-    lines+=["",RISK_WARNING_AR,f"👤 {BRAND}"]
+        lines.append("🕯 النموذج: " + " | ".join(
+            f"{p['name']}{'[' + p.get('tf', '').upper() + ']' if p.get('tf') else ''}" for p in pats[:2]))
+    lines += ["", RISK_WARNING_AR, f"👤 {BRAND}"]
     return "\n".join(x for x in lines if x is not None)
 
 def vip_result_teaser(coin,side,e,trade):
