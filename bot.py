@@ -230,7 +230,7 @@ BE_OFFSET_R=0.05; TRAIL_ATR=5.0; MAX_HOLD_HOURS=168; MAX_HOLD=42  # 4H systems: 
 # Systems are INDEPENDENT: different rules, different stops, different trails.
 V10_RR=(1.0,1.7,2.6,3.8); V10_FRACS=(0.35,0.30,0.20,0.15)      # optional partial TPs in R (trail is primary exit)
 # Long: stop 4.0×ATR(4H), trail 5.0×ATR | Short: stop 3.0×ATR(4H), trail 4.0×ATR
-V10_ATR_MULT=4.0; V10_RISK_MIN_PCT=0.015; V10_RISK_MAX_PCT=0.025   # SL always 1.5%..2.5% of price (user)
+V10_ATR_MULT=4.0; V10_RISK_MIN_PCT=0.012; V10_RISK_MAX_PCT=0.030   # ATR stop floor 1.2% .. cap 3.0%
 V10_EXEC_TF="4h"; V10_MAX_HOLD_BARS=42                           # ~7 days on 4H (research avg hold ~168h long / 124h short)
 FUNDING_8H=0.0001                                                # funding estimate charged per 8h held (live + /bt)
 ALLOW_C_POSTS=_e("ALLOW_C_POSTS","0")=="1"                      # grade C = radar only: never published unless enabled
@@ -251,8 +251,8 @@ USER_RISK_PCT=0.01                   # 1% equity risk per trade (position size =
 
 # ===== v11 tunables: shared by live, tracking and backtest ===============================================
 V10_DEFAULTS=dict(stop_tf="4h",stop_k=4.0,min_adx=0.0,cooldown=0,rr="base",
-                  long_stop_k=4.0,long_trail_k=5.0,long_vol=0.30,
-                  short_stop_k=3.0,short_trail_k=4.0,short_vol=0.50)
+                  long_stop_k=3.0,long_trail_k=5.0,long_vol=0.30,
+                  short_stop_k=2.5,short_trail_k=4.0,short_vol=0.50)
 V10_RR_SETS={"base":(1.0,1.7,2.6,3.8),"runner":(1.5,2.5,4.0,6.0)}
 REAL_FEE=0.0005; REAL_SLIP=0.0002     # realistic majors cost (taker 0.05% + 0.02% slippage per side)
 
@@ -1252,7 +1252,7 @@ def _ai_radar_result(sym, kind="opportunity"):
 
 
 def explosion_radar(sym):
-    """Radar: volume spike (>=2x) AND a real 4h move (>=2%). Direction comes from the v10 engine."""
+    """Radar: volume spike (>=2x) AND a real 4h move (>=2%). Direction comes from the v11 Dual engine."""
     r=_ai_radar_result(sym,"liquidity_explosion_watch")
     if not r: return None
     try:
@@ -1305,7 +1305,7 @@ def bottom_radar(sym):
     except Exception: return None
 
 def short_radar(sym):
-    """Radar: confirmed-grade SHORT from the v10 engine."""
+    """Radar: confirmed-grade SHORT from the v11 Dual engine."""
     r=_ai_radar_result(sym,"short_opportunity")
     if not r or r["side"]!=-1 or not _grade_ok(r.get("grade","C")): return None
     try:
@@ -1744,35 +1744,51 @@ def _ai_usage_write(state):
 
 
 def v10_levels(price,side,atr,atr_1h=None,params=None):
-    """Fixed % targets + ATR-based stop clamped to 1.5%–2.5%.
+    """ATR-smart stop + R-based targets (adaptive to each coin's volatility).
 
-    Targets from entry (user request):
-      TP1 2.5% · TP2 4.5% · TP3 7% · TP4 10%
-    Stop: ATR × side k, hard-clamped between 1.5% and 2.5% of price.
-    Trail remains live management after 0.5R.
+    STOP (best practical design for dual systems + your leverage):
+      1) Base = stop_k × ATR(4H)   → long default 3.0× · short default 2.5×
+      2) Floor = max(1.2% of price, 0.75×ATR)  → never inside noise
+      3) Cap  = 3.0% of price                 → safe with 10–20× leverage
+      4) Trail still uses trail_k × ATR after 0.5R (live management)
+
+    TARGETS (scale with the actual stop = 1R):
+      TP1 = 1.0R · TP2 = 1.6R · TP3 = 2.4R · TP4 = 3.2R
+      each target hard-capped at 12% from entry so nothing absurd appears.
     """
     prm = params or v10_params()
     price = float(price)
     side = int(side)
     atr = float(atr) if atr is not None and np.isfinite(atr) and float(atr) > 0 else price * 0.01
-    stop_k = float(prm.get("long_stop_k", 4.0)) if side == 1 else float(prm.get("short_stop_k", 3.0))
+
+    # Slightly tighter than pure research (4/3) — better for 10–20× leverage
+    stop_k = float(prm.get("long_stop_k", 3.0)) if side == 1 else float(prm.get("short_stop_k", 2.5))
     trail_k = float(prm.get("long_trail_k", 5.0)) if side == 1 else float(prm.get("short_trail_k", 4.0))
 
-    # Stop distance: ATR-based, always between 1.5% and 2.5% of price
-    SL_MIN_PCT, SL_MAX_PCT = 0.015, 0.025
-    risk = atr * stop_k
-    risk = max(price * SL_MIN_PCT, min(price * SL_MAX_PCT, risk))
+    SL_MIN_PCT, SL_MAX_PCT = 0.012, 0.030
+    raw = atr * stop_k
+    floor = max(price * SL_MIN_PCT, 0.75 * atr)
+    risk = max(floor, min(price * SL_MAX_PCT, raw))
 
-    # Fixed percentage targets
-    tp_pcts = (0.025, 0.045, 0.07, 0.10)  # 2.5%, 4.5%, 7%, 10%
+    # R-multiples of the real stop distance
+    rr_steps = (1.0, 1.6, 2.4, 3.2)
     fracs = (0.30, 0.25, 0.25, 0.20)
-    tps = [{
-        "px": price + side * price * pct,
-        "pct": round(pct * 100, 2),
-        "frac": frac,
-        "hit": False,
-        "src": "V11_FIXED_PCT",
-    } for pct, frac in zip(tp_pcts, fracs)]
+    tps = []
+    for r_mult, frac in zip(rr_steps, fracs):
+        dist = risk * r_mult
+        if dist / price > 0.12:  # hard cap 12% from entry
+            break
+        tps.append({
+            "px": price + side * dist,
+            "pct": round(100 * dist / price, 2),
+            "frac": frac,
+            "hit": False,
+            "src": "V11_ATR_R",
+        })
+    if not tps:
+        dist = min(risk, price * 0.12)
+        tps = [{"px": price + side * dist, "pct": round(100 * dist / price, 2),
+                "frac": 1.0, "hit": False, "src": "V11_ATR_R"}]
 
     return {
         "entry": price,
@@ -4274,48 +4290,107 @@ def _v10_visible(t1,t4,sig_close):
 
 
 def v10_replay(sym,d4,h1,m15,max_decisions=None,params=None):
-    """Replay the LIVE engine on every closed 15m candle, then manage each trade with the SAME trade_step as live.
-    - decision sees only candles already closed at that moment (4H/1H/15M clipped to the signal time)
-    - entry = open of the next 15m candle (live: the 15m close ~ the same price), costs = trade_cost_r (fees+slip+funding est.)
-    - one open trade per symbol; only CONFIRMED opportunities are traded (same rule as autopost)
-    Returns (trades, data_start_ms, data_end_ms)."""
-    max_decisions=int(max_decisions or BT_MAX_DECISIONS); prm=params or v10_params()
-    t4=d4["t"].to_numpy(dtype="int64"); t1=h1["t"].to_numpy(dtype="int64"); t15=m15["t"].to_numpy(dtype="int64")
-    if len(t1)<206 or len(t4)<211 or len(t15)<100: return [],0,0
-    mask=_v10_trigger_mask(m15).to_numpy()
-    o15=m15["open"].to_numpy(dtype=float); h15=m15["high"].to_numpy(dtype=float)
-    l15=m15["low"].to_numpy(dtype=float); c15=m15["close"].to_numpy(dtype=float); a15=m15["atr"].to_numpy(dtype=float)
-    first=max(60,int(np.searchsorted(t15,int(t1[204])+TF_MS["1h"],side="left")))
-    if first>=len(t15)-2: return [],0,0
-    data_start,data_end=int(t15[first]),int(t15[-1])
-    trades=[]; calls=0; next_ok=0
-    for j in range(first,len(t15)-1):
-        if not mask[j]: continue
-        sig_close=int(t15[j])+TF_MS["15m"]
-        if sig_close<next_ok: continue
-        e1,e4=_v10_visible(t1,t4,sig_close)
-        if e1<205 or e4<210: continue
-        calls+=1
-        if calls>max_decisions: break
-        try: dec=_ryma_v10_hybrid_decision(sym,h1.iloc[:e1],m15.iloc[:j+1],float(c15[j]),{"_df_4h":d4.iloc[:e4]},prm)
-        except NoData: continue
-        if not dec["opportunity"]: continue
-        side=int(dec["side"]); entry_i=j+1
-        fill=float(o15[entry_i]); lv=v10_levels(fill,side,dec["atr"],dec.get("atr_1h"),prm)
-        p=new_trade(sym,V10_EXEC_TF,side,lv,int(t15[j]),dec["grade"],dec.get("setup","V10"))
-        k=entry_i
-        while k<len(t15) and p["state"] in ("pending","open"):
-            trade_step(p,o15[k],h15[k],l15[k],c15[k],a15[k]); k+=1
-        if p["state"]!="closed": break          # ran out of data: an unfinished trade is not counted
-        exit_i=k-1
-        gross=round(p["realized"],4)
-        trades.append(dict(coin=sym,sym=sym,t=int(t15[entry_i]),signal_t=sig_close,R=p["R"],gross_R=gross,
-            exit=p["result"],bars=p["bars"],tps=sum(1 for x in p["tps"] if x["hit"]),cost=round(gross-p["R"],4),
-            grade=dec["grade"],score=dec["score"],side=side,setup=dec.get("setup","V10"),
-            strategy="Ryma v10 Adaptive Hybrid",risk_pct=round(100*lv["risk"]/fill,4),hours=p["bars"]*0.25,entry=fill,sl=lv["sl"],tp=[x["px"] for x in lv["tps"]],
-            data_start=data_start,data_end=data_end,signal_tf="1h",trigger_tf="15m",regime_tf="4h"))
-        next_ok=int(t15[exit_i])+TF_MS["15m"]+(prm["cooldown"]*TF_MS["15m"] if p["R"]<0 else 0)
-    return trades,data_start,data_end
+    """Replay Ryma v11 Dual Systems on every CLOSED 4H bar (same engine as live).
+
+    - Signal: L_vol_break (long) / S_keltner (short) on closed 4H only
+    - Entry: open of the NEXT 4H candle (no look-ahead)
+    - Management: trade_step on subsequent 4H bars (trail primary, fixed % TPs optional)
+    - Costs: same trade_cost_r as live (fees + slip + funding estimate)
+    - One open trade per symbol; only confirmed opportunities (grade A/B)
+    Returns (trades, data_start_ms, data_end_ms).
+    """
+    max_decisions = int(max_decisions or BT_MAX_DECISIONS)
+    prm = params or v10_params()
+    d4 = _ensure_dual_indicators(d4)
+    if h1 is not None and len(h1) >= 50 and "ema50" not in h1.columns:
+        h1 = add_indicators(h1, 100)
+    if m15 is not None and len(m15) >= 50 and "atr" not in m15.columns:
+        m15 = add_indicators(m15, 50)
+
+    t4 = d4["t"].to_numpy(dtype="int64")
+    o4 = d4["open"].to_numpy(dtype=float)
+    h4 = d4["high"].to_numpy(dtype=float)
+    l4 = d4["low"].to_numpy(dtype=float)
+    c4 = d4["close"].to_numpy(dtype=float)
+    a4 = d4["atr"].to_numpy(dtype=float)
+    if len(t4) < 220:
+        return [], 0, 0
+
+    # Need enough history for EMA200 + Donchian/Keltner; start after warm-up
+    first = 210
+    if first >= len(t4) - 2:
+        return [], 0, 0
+    data_start, data_end = int(t4[first]), int(t4[-1])
+    trades = []
+    calls = 0
+    next_ok = 0
+    tf_ms = TF_MS.get("4h", 14_400_000)
+
+    for j in range(first, len(t4) - 1):
+        sig_close = int(t4[j]) + tf_ms
+        if sig_close < next_ok:
+            continue
+        calls += 1
+        if calls > max_decisions:
+            break
+
+        # Slice frames as-of this closed 4H bar (no look-ahead)
+        d4_slice = d4.iloc[: j + 1]
+        price = float(c4[j])
+        # Optional 1H context clipped to bars closed at sig_close
+        h1_slice = None
+        if h1 is not None and len(h1) > 50:
+            t1 = h1["t"].to_numpy(dtype="int64")
+            e1 = int(np.searchsorted(t1, sig_close, side="left"))
+            if e1 >= 50:
+                h1_slice = h1.iloc[:e1]
+        m15_slice = None
+        if m15 is not None and len(m15) > 30:
+            t15 = m15["t"].to_numpy(dtype="int64")
+            e15 = int(np.searchsorted(t15, sig_close, side="left"))
+            if e15 >= 30:
+                m15_slice = m15.iloc[:e15]
+
+        try:
+            dec = _ryma_v10_hybrid_decision(
+                sym, h1_slice if h1_slice is not None else d4_slice,
+                m15_slice if m15_slice is not None else d4_slice,
+                price, {"_df_4h": d4_slice}, prm)
+        except NoData:
+            continue
+        if not dec.get("opportunity"):
+            continue
+
+        side = int(dec["side"])
+        entry_i = j + 1
+        fill = float(o4[entry_i])
+        lv = v10_levels(fill, side, dec["atr"], None, prm)
+        p = new_trade(sym, "4h", side, lv, int(t4[j]), dec["grade"], dec.get("setup", "V11"))
+        k = entry_i
+        while k < len(t4) and p["state"] in ("pending", "open"):
+            trade_step(p, o4[k], h4[k], l4[k], c4[k], a4[k])
+            k += 1
+        if p["state"] != "closed":
+            break  # unfinished at end of data — do not count
+        exit_i = k - 1
+        gross = round(p["realized"], 4)
+        strat = dec.get("strategy") or ("L_vol_break" if side == 1 else "S_keltner")
+        trades.append(dict(
+            coin=sym, sym=sym, t=int(t4[entry_i]), signal_t=sig_close,
+            R=p["R"], gross_R=gross, exit=p["result"], bars=p["bars"],
+            tps=sum(1 for x in p["tps"] if x["hit"]), cost=round(gross - p["R"], 4),
+            grade=dec["grade"], score=dec.get("score", 0), side=side,
+            setup=dec.get("setup", "V11"), strategy=strat,
+            risk_pct=round(100 * lv["risk"] / fill, 4),
+            hours=p["bars"] * 4.0,  # 4H bars
+            entry=fill, sl=lv["sl"], tp=[x["px"] for x in lv["tps"]],
+            data_start=data_start, data_end=data_end,
+            signal_tf="4h", trigger_tf="4h", regime_tf="4h",
+        ))
+        # Cooldown after a loss (in 4H bars)
+        cd_bars = int(prm.get("cooldown", 0))
+        next_ok = int(t4[exit_i]) + tf_ms + (cd_bars * tf_ms if p["R"] < 0 else 0)
+    return trades, data_start, data_end
 
 
 
@@ -4353,7 +4428,7 @@ def _bt_frames_days(sym,days=60):
 
 
 def backtest_symbol(sym, years=1.0, params=None):
-    """Replay the live v10 engine (current live parameters unless `params` is given) over futures history."""
+    """Replay the live v11 Dual Systems engine (L_vol_break / S_keltner on 4H) over futures history."""
     d4,h1,m15,summary=_bt_frames(sym,years)
     trades,a,b=v10_replay(sym,d4,h1,m15,params=params)
     for tr in trades: tr["data_source"]=summary
@@ -4397,7 +4472,7 @@ def opt_report(rows,syms,years,errors=None):
     base=rows[0]
     elig=[r for r in rows[1:] if r["train"]["n"]>=150 and r["test"]["n"]>=60]
     elig.sort(key=lambda r:r["train"]["avg"],reverse=True)
-    L=[f"🔬 Optimiser v10 · {len(syms)} عملة · {years:g} سنة · {len(rows)} تركيبة · {BOT_VERSION}",
+    L=[f"🔬 Optimiser v11 Dual · {len(syms)} عملة · {years:g} سنة · {len(rows)} تركيبة · {BOT_VERSION}",
        "الترتيب حسب TRAIN فقط. TEST للتحقق ولم يُستعمل في الاختيار.",
        f"⚠️ {len(rows)} تركيبة = احتمال أن يظهر رابح بالصدفة؛ لا تعتمد إلا ما كان موجباً في TEST بعد التكلفة الواقعية وأعده على فترة/عملات أخرى.","",
        f"الأساس: {fmt_p(base['params'])}",
@@ -5275,7 +5350,7 @@ def bt_report(per,tmin,tmax,label,errors=None):
     _window_days=_window_match.group(1) if _window_match else "غير محددة"
     allt=[x for tr in (per or {}).values() if isinstance(tr,list) for x in tr
           if isinstance(x,dict) and isinstance(x.get("t"),(int,float)) and isinstance(x.get("R"),(int,float))]
-    lines=[f"📊 Backtest v10 · {label} ({len(per or {})} عملة صالحة) · {BOT_VERSION}",
+    lines=[f"📊 Backtest v11 Dual · {label} ({len(per or {})} عملة صالحة) · {BOT_VERSION}",
            f"📥 عملات فشل تحميلها/اختبارها: {len(errors)}",
            "🧠 المحرك المُختبَر = نفس محرك الإشارات الحية: 4H نظام + 1H تأكيد + 15M محفز (فرص مؤكدة فقط).",
            "🕯️ القرار عند إغلاق شمعة 15M، الدخول عند افتتاح التالية، والإدارة بنفس trade_step الحي (TP جزئي، BE بعد TP1، Trailing بعد TP2، حد أقصى 48 ساعة).",
@@ -6177,7 +6252,7 @@ async def _run_bt(update,ctx,syms,label,days):
     try:
         label=f"{label} · {int(days)}D"
         wait=await update.message.reply_text(
-            f"⏳ Backtest v10 على {len(syms)} عملة · آخر {int(days)} يوماً\\n"
+            f"⏳ Backtest v11 Dual على {len(syms)} عملة · آخر {int(days)} يوماً\\n"
             "4H + 1H + 15M — بيانات تمهيدية للمؤشرات خارج نافذة القياس.")
         per,a,b,errors=await asyncio.to_thread(backtest_many_days,syms,int(days),1)
         text,_=bt_report(per,a,b,label,errors)
@@ -6218,7 +6293,7 @@ async def _run_opt(update,syms,years):
         await update.message.reply_text("⏳ يوجد اختبار آخر قيد التشغيل؛ انتظر حتى ينتهي."); return
     _BT_BUSY[0]=True
     state={"stage":"load","done":0,"total":len(syms)}
-    wait=await update.message.reply_text(f"⏳ Optimiser v10 · {len(syms)} عملة · {years:g} سنة · {len(V10_GRID)} تركيبة\nتحميل البيانات ثم تشغيل التركيبات (قد يستغرق 15–40 دقيقة).")
+    wait=await update.message.reply_text(f"⏳ Optimiser v11 Dual · {len(syms)} عملة · {years:g} سنة · {len(V10_GRID)} تركيبة\nتحميل البيانات ثم تشغيل التركيبات (قد يستغرق 15–40 دقيقة).")
     try:
         def work():
             data={}; errors={}
@@ -6232,7 +6307,7 @@ async def _run_opt(update,syms,years):
         task=asyncio.create_task(asyncio.to_thread(work))
         while not task.done():
             await asyncio.sleep(30)
-            try: await wait.edit_text(f"⏳ Optimiser v10 · {'تحميل' if state['stage']=='load' else 'تشغيل التركيبات'} {state['done']}/{state['total']}")
+            try: await wait.edit_text(f"⏳ Optimiser v11 Dual · {'تحميل' if state['stage']=='load' else 'تشغيل التركيبات'} {state['done']}/{state['total']}")
             except Exception: pass
         rows,errors,loaded=task.result()
         if not rows:
@@ -7381,7 +7456,7 @@ _radar_seen = {}
 
 
 def spot_opportunities(limit=12):
-    """Spot watch-list built from the SAME v10 engine: LONG side, 4H regime bullish, 1H confirmed.
+    """Spot watch-list built from the SAME v11 Dual engine: LONG side, 4H regime bullish, 1H confirmed.
     (The previous version called the engine without 4H/15M context, raised NoData for every coin and always returned nothing.)"""
     out=[]
     try: rows=binance_futures_all_tickers() or []
