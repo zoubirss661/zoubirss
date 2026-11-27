@@ -69,7 +69,7 @@ RYMA_AI_ENABLED = _e("RYMA_AI_ENABLED", "1") == "1"
 RYMA_AI_PROVIDER = "hybrid_rules"  # local deterministic MTF rules; optional ML is auxiliary
 RYMA_AI_API_KEY = _e("RYMA_AI_API_KEY", _e("OPENAI_API_KEY"))
 RYMA_AI_BASE_URL = _e("RYMA_AI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-RYMA_AI_MODEL = "Ryma v11 Dual Systems (L_vol_break / S_keltner)"
+RYMA_AI_MODEL = "Ryma SYS 4H long/short rules"
 RYMA_AI_TIMEOUT = max(15, _int("RYMA_AI_TIMEOUT", 45))
 RYMA_AI_MAX_TOKENS = max(300, min(3000, _int("RYMA_AI_MAX_TOKENS", 600)))
 # Free-tier protection: serialize calls, keep below the observed 8 RPM ceiling,
@@ -87,7 +87,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto v11 Dual Systems · L_vol_break + S_keltner · 2026-11-26"
+BOT_VERSION = "Ryma Crypto SYS Long/Short Engine (L_vol_break + S_keltner, 4H) · 2026-11-27"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -222,71 +222,38 @@ CYCLE_PREDICT=14400; CYCLE_ALPHA_SUMMARY=14400; CYCLE_BOTTOMS_AUTO=21600
 CYCLE_GOLDEN=18000; CYCLE_PROMO=604800; CROSS_CHECK_INTERVAL=3600
 SMART_PROFIT_DAYS=99; SMART_MAX_AGE_DAYS=3; SMART_FORCE_DAYS=99   # live-only early exits off: live == backtest (48h time stop only)
 SMART_FILL_TRIGGER=0.8; CLEANUP_EVERY_CYCLES=12
-BE_OFFSET_R=0.05; TRAIL_ATR=5.0; MAX_HOLD_HOURS=168; MAX_HOLD=42  # 4H systems: up to ~7 days (research avg hold)
+BE_OFFSET_R=0.05; TRAIL_ATR=2.0; MAX_HOLD_HOURS=48; MAX_HOLD=12   # hard cap: 48 hours (12 x 4H bars)
 
-# ===== Ryma v11 Dual Systems (from quantitative research 2022-2026, 16 perps, 4H) =====
-# LONG-ONLY  : L_vol_break  — volume-confirmed Donchian(20) breakout above EMA200
-# SHORT-ONLY : S_keltner    — Keltner lower-band break inside confirmed downtrend
-# Systems are INDEPENDENT: different rules, different stops, different trails.
-V10_RR=(1.0,1.7,2.6,3.8); V10_FRACS=(0.35,0.30,0.20,0.15)      # optional partial TPs in R (trail is primary exit)
-# Long: stop 4.0×ATR(4H), trail 5.0×ATR | Short: stop 3.0×ATR(4H), trail 4.0×ATR
-V10_ATR_MULT=4.0; V10_RISK_MIN_PCT=0.012; V10_RISK_MAX_PCT=0.030   # ATR stop floor 1.2% .. cap 3.0%
-V10_EXEC_TF="4h"; V10_MAX_HOLD_BARS=42                           # ~7 days on 4H (research avg hold ~168h long / 124h short)
+# ===== Ryma v10: single source of truth (live signals, radars, tracking and /bt all read THESE numbers) =====
+V10_RR=(1.0,1.7,2.6,3.8); V10_FRACS=(0.35,0.30,0.20,0.15)      # targets in R and the share closed at each
+V10_ATR_MULT=1.6; V10_RISK_MIN_PCT=0.0035; V10_RISK_MAX_PCT=0.025  # stop = 1.6*ATR(15m) clamped to 0.35%..2.5%
+V10_EXEC_TF="15m"; V10_MAX_HOLD_BARS=192                          # 192 x 15m = 48 hours maximum
+# ===== SYS: independent LONG / SHORT systems (research files systems.py / final_systems.py) =====
+SYS_TF="4h"; SYS_MIN_BARS=320; SYS_FETCH_BARS=450; SYS_RVOL_MIN=1.5
+SYS_CFG={1:dict(name="L_vol_break",stop=4.0,trail=5.0,vol=0.30,weak={"LTC","DOT"}),
+         -1:dict(name="S_keltner",stop=3.0,trail=4.0,vol=0.50,weak={"TRX"})}
+SYS_MARGIN_PCT=0.10          # every trade uses 10% of capital as margin
+SYS_LEV_MAX=20               # absolute leverage ceiling
+SYS_LIQ_FRAC=0.6             # stop must sit within 60% of the liquidation distance (1/lev)
+SYS_REF_R=(1.0,2.0,3.0,5.0)  # informational reference levels only (the systems have NO take-profit)
+SYS_DEFAULTS=dict(lev=10,cap_h=48,long=True,short=True)
 FUNDING_8H=0.0001                                                # funding estimate charged per 8h held (live + /bt)
-ALLOW_C_POSTS=_e("ALLOW_C_POSTS","0")=="1"                      # grade C = radar only: never published unless enabled
+ALLOW_C_POSTS=_e("ALLOW_C_POSTS","0")=="1"                      # grade C = radar only (no confirmed 15M trigger): never published unless explicitly enabled
 FREE_TP_COUNT=3; VIP_TP_COUNT=4                                  # FREE sees 3 targets, VIP sees 4
-VIP_B_PER_DAY=_int("VIP_B_PER_DAY",3); VIP_B_MIN_SCORE=_int("VIP_B_MIN_SCORE",7)
-VIP_RESULTS_IN_FREE=_e("VIP_RESULTS_IN_FREE","1")=="1"
-VIP_CHART_MODE=_e("VIP_CHART_MODE","pattern").lower()
-RYMA_AUTOPOST=_e("RYMA_AUTOPOST","0" if TRENDSPIDER_ENABLED else "1")=="1"
-SHORT_FREE_LOOP=_e("SHORT_FREE_LOOP","0")=="1"
+VIP_B_PER_DAY=_int("VIP_B_PER_DAY",3); VIP_B_MIN_SCORE=_int("VIP_B_MIN_SCORE",7)   # best B setups are ALSO sent to VIP (4 targets)
+VIP_RESULTS_IN_FREE=_e("VIP_RESULTS_IN_FREE","1")=="1"         # mirror VIP results (wins AND losses) into FREE as teasers
+VIP_CHART_MODE=_e("VIP_CHART_MODE","pattern").lower()           # pattern = chart only for A trades / when a pattern is detected
+RYMA_AUTOPOST=_e("RYMA_AUTOPOST","0" if TRENDSPIDER_ENABLED else "1")=="1"   # own scanner: off when TrendSpider is the trigger
+SHORT_FREE_LOOP=_e("SHORT_FREE_LOOP","0")=="1"                  # legacy RSI-only short list for FREE: off by default
 BT_MAX_DECISIONS=max(200,min(50000,_int("BT_MAX_DECISIONS",20000)))
 SHADOW_MAX_OPEN=60
 
-# User risk preference: ~10% capital allocation, leverage capped 10–20×.
-# Internal risk-per-trade remains conservative (1% equity risk) so leverage stays low.
-USER_CAPITAL_ALLOC_PCT=0.10          # suggested notional base ≈ 10% of equity
-USER_MAX_LEVERAGE=20                 # hard ceiling; prefer 10–15× in practice
-USER_RISK_PCT=0.01                   # 1% equity risk per trade (position size = risk$ / stop_distance)
-
-# ===== v11 tunables: shared by live, tracking and backtest ===============================================
-V10_DEFAULTS=dict(stop_tf="4h",stop_k=4.0,min_adx=0.0,cooldown=0,rr="base",
-                  long_stop_k=3.0,long_trail_k=5.0,long_vol=0.30,
-                  short_stop_k=2.5,short_trail_k=4.0,short_vol=0.50)
+# ===== v10 tunables: ONE parameter set shared by live signals, tracking and every backtest ========================
 V10_RR_SETS={"base":(1.0,1.7,2.6,3.8),"runner":(1.5,2.5,4.0,6.0)}
-REAL_FEE=0.0005; REAL_SLIP=0.0002     # realistic majors cost (taker 0.05% + 0.02% slippage per side)
+REAL_FEE=0.0005; REAL_SLIP=0.0002     # realistic majors cost (taker 0.05% + 0.02% slippage per side), shown next to the configured one
 
-def _v10_clean(p):
-    out=dict(V10_DEFAULTS); out.update(p or {})
-    if out["stop_tf"] not in ("15m","1h","4h"): raise ValueError("stop_tf must be 15m, 1h or 4h")
-    out["stop_k"]=float(out["stop_k"]); out["min_adx"]=float(out["min_adx"]); out["cooldown"]=int(out["cooldown"])
-    for k in ("long_stop_k","long_trail_k","short_stop_k","short_trail_k","long_vol","short_vol"):
-        if k in out: out[k]=float(out[k])
-    if not 0.5<=out["stop_k"]<=6.0: raise ValueError("stop_k must be within 0.5..6")
-    if not 0<=out["min_adx"]<=40: raise ValueError("min_adx must be within 0..40")
-    if not 0<=out["cooldown"]<=96: raise ValueError("cooldown must be within 0..96 (15m bars)")
-    if out["rr"] not in V10_RR_SETS: raise ValueError("rr must be base or runner")
-    return out
-
-def v10_params(override=None):
-    p=dict(V10_DEFAULTS)
-    try:
-        with store.lock: p.update(store.data.get("settings",{}).get("v10_params") or {})
-    except Exception: pass
-    if override: p.update(override)
-    try: return _v10_clean(p)
-    except ValueError: return dict(V10_DEFAULTS)
-
-def in_cooldown(sym):
-    """After a LOSING real trade on a coin, skip that coin for `cooldown` 15m bars (same rule in /bt)."""
-    n=v10_params()["cooldown"]
-    if n<=0: return False
-    with store.lock:
-        h=[x for x in store.data.get("history",[]) if x.get("coin")==sym and not x.get("shadow") and x.get("setup")!="RADAR"]
-    if not h: return False
-    last=max(h,key=lambda x:x.get("closed") or 0)
-    return (last.get("R") or 0)<0 and int(time.time()*1000)-int(last.get("closed") or 0)<n*TF_MS["15m"]
-MIN_DAILY_VOLUME_USD=5_000_000; VIP_MIN_LIQUIDITY=3_000_000; RISK_SIZE={"A+":0.10,"A":0.08,"B":0.05,"C":0.02}
+def in_cooldown(sym): return False   # SYS systems have no cooldown rule (not part of the researched rules)
+MIN_DAILY_VOLUME_USD=5_000_000; VIP_MIN_LIQUIDITY=3_000_000; RISK_SIZE={"A+":0.10,"A":0.10,"B":0.10,"C":0.10}
 PREDICT_BB_SQZ=0.75; PREDICT_VOL_BUILDUP=1.4; PREDICT_RSI_NEUTRAL=(42,58)
 PREDICT_OI_CHANGE_MIN=3.0; PREDICT_FUNDING_EXTREME=0.05; PREDICT_TOP_N=10; PREDICT_TF="4h"
 BOTTOM_MIN_DIFF=-60; BOTTOM_MAX_DIFF=-10; BOTTOM_RSI_RANGE=(25,55)
@@ -423,7 +390,7 @@ TEXTS = {
         "close_btn": "❌ إغلاق",
         "calc_prompt": "🧮 **حاسبة إدارة المخاطر ({sym})**\n\nأرسل رأس مالك ونسبة المخاطرة مفصولة بمسافة.\nمثال: `1000 2`",
         "port_prompt": "📊 **إضافة {sym} للمحفظة**\n\nكم المبلغ الذي استثمرته بالدولار؟\nمثال: `100`",
-        "risk_res": "🧮 **نتيجة إدارة المخاطر لـ {sym}:**\n\n💰 رأس المال: ${cap}\n🛑 المخاطرة ({risk_pct}%): ${risk_amt:.2f}\n➡️ حجم العقد: {size:.4f}\n💵 قيمة الصفقة: ${value:.2f}\n\n⚙️ **الرافعة المقترحة:** {lev:.1f}x (حد أقصى 10–20×)\n📌 تخصيص مقترح ≈ 10% من رأس المال\n<i>(استخدم دائماً العزل Isolated)</i>",
+        "risk_res": "🧮 **نتيجة إدارة المخاطر لـ {sym}:**\n\n💰 رأس المال: ${cap}\n🛑 المخاطرة ({risk_pct}%): ${risk_amt:.2f}\n➡️ حجم العقد: {size:.4f}\n💵 قيمة الصفقة: ${value:.2f}\n\n⚙️ **الرافعة المقترحة:** {lev:.1f}x\n<i>(استخدم دائماً العزل Isolated)</i>",
         "risk_err": "⚠️ صيغة خاطئة (مثال: 1000 2)",
         "port_added": "✅ تمت إضافة {sym} إلى محفظتك (${amount}).",
         "port_err": "⚠️ أرسل رقماً صحيحاً (مثال: 100)",
@@ -455,7 +422,7 @@ TEXTS = {
         "close_btn": "❌ Close",
         "calc_prompt": "🧮 **Risk Calculator ({sym})**\n\nSend your capital and risk % separated by a space.\nExample: `1000 2`",
         "port_prompt": "📊 **Add {sym} to Portfolio**\n\nHow much did you invest in USD?\nExample: `100`",
-        "risk_res": "🧮 **Risk Management Result for {sym}:**\n\n💰 Capital: ${cap}\n🛑 Risk ({risk_pct}%): ${risk_amt:.2f}\n➡️ Position Size: {size:.4f}\n💵 Position Value: ${value:.2f}\n\n⚙️ **Suggested Leverage:** {lev:.1f}x (cap 10–20×)\n📌 Suggested allocation ≈ 10% of capital\n<i>(Always use Isolated margin)</i>",
+        "risk_res": "🧮 **Risk Management Result for {sym}:**\n\n💰 Capital: ${cap}\n🛑 Risk ({risk_pct}%): ${risk_amt:.2f}\n➡️ Position Size: {size:.4f}\n💵 Position Value: ${value:.2f}\n\n⚙️ **Suggested Leverage:** {lev:.1f}x\n<i>(Always use Isolated margin)</i>",
         "risk_err": "⚠️ Invalid format (e.g., 1000 2)",
         "port_added": "✅ {sym} added to your portfolio (${amount}).",
         "port_err": "⚠️ Send a valid number (e.g., 100)",
@@ -1251,63 +1218,66 @@ def _ai_radar_result(sym, kind="opportunity"):
         return None
 
 
+def _sys_forming(res,min_met=3):
+    f=res.get("factor_scores") or {}
+    return (not res.get("opportunity")) and int(f.get("conds_met",0))>=min_met
+
+def _sys_missing(res):
+    conds=(res.get("sys_conds") or {}).get(res["side"]) or []
+    return [n for n,v in conds if not v]
+
 def explosion_radar(sym):
-    """Radar: volume spike (>=2x) AND a real 4h move (>=2%). Direction comes from the v11 Dual engine."""
+    """Radar: 4H volume explosion (RVOL>=2) while the SYS conditions of that side are (almost) complete."""
     r=_ai_radar_result(sym,"liquidity_explosion_watch")
     if not r: return None
     try:
-        d=get_candles(sym,"1h",60,ttl=120,min_bars=30)
-        if d is None or len(d)<20: return None
-        avg=float(d["volume"].iloc[-20:-1].mean())
-        vol_ratio=float(d["volume"].iloc[-1]/avg) if avg>0 else 0.0
-        change=float(d["close"].iloc[-1]/d["close"].iloc[-5]-1)*100
-        if vol_ratio<2.0 or abs(change)<2.0: return None
-        r.update(vol_ratio=round(vol_ratio,2),price_change=round(change,2))
+        res=get_analysis(sym); f=res.get("factor_scores") or {}
+        rv=f.get("rvol_4h") or 0.0
+        if rv<2.0 or int(f.get("conds_met",0))<3: return None
+        d=res["df"]; change=float(d["close"].iloc[-1]/d["close"].iloc[-2]-1)*100
+        r.update(vol_ratio=round(float(rv),2),price_change=round(change,2),missing=_sys_missing(res))
         return r
     except Exception: return None
 
 def pump_radar(sym):
-    """Radar: LONG engine side + rising 4h (>=2%) + volume >=1.5x."""
+    """Radar: LONG system side (L_vol_break) with >=3/4 conditions, RVOL>=1.5 and a rising 4H bar (>=2%)."""
     r=_ai_radar_result(sym,"momentum_opportunity")
     if not r or r["side"]!=1: return None
     try:
-        d=get_candles(sym,"1h",60,ttl=120,min_bars=30)
-        if d is None or len(d)<20: return None
-        avg=float(d["volume"].iloc[-20:-1].mean())
-        c1=(float(d["close"].iloc[-1])/float(d["close"].iloc[-2])-1)*100
-        c4=(float(d["close"].iloc[-1])/float(d["close"].iloc[-5])-1)*100
-        vr=float(d["volume"].iloc[-1]/avg) if avg>0 else 0.0
-        if c4<2.0 or vr<1.5 or c1<=0: return None
-        r.update(change_1h=round(c1,2),change_4h=round(c4,2),vol_ratio=round(vr,2))
+        res=get_analysis(sym); f=res.get("factor_scores") or {}
+        if int(f.get("conds_met",0))<3 or (f.get("rvol_4h") or 0)<1.5: return None
+        d=res["df"]; c4=(float(d["close"].iloc[-1])/float(d["close"].iloc[-2])-1)*100
+        c24=(float(d["close"].iloc[-1])/float(d["close"].iloc[-7])-1)*100 if len(d)>7 else 0.0
+        if c4<2.0: return None
+        r.update(change_1h=round(c4,2),change_4h=round(c4,2),change_24h=round(c24,2),vol_ratio=round(float(f.get("rvol_4h")),2),missing=_sys_missing(res))
         return r
     except Exception: return None
 
 def bottom_radar(sym):
-    """Radar: LONG engine side while price is stretched under EMA200 and already rebounding (BOTTOM_* thresholds)."""
-    r=_ai_radar_result(sym,"potential_reversal")
-    if not r or r["side"]!=1: return None
+    """Radar (watch only): price is 0..8% UNDER EMA200 on 4H and rebounding — the first condition the LONG system needs.
+    It is never a trade by itself: L_vol_break only fires after close>EMA200 + Donchian20 breakout + RVOL."""
     try:
-        d=add_indicators(r["df"],100); last=d.iloc[-1]; price=float(r["price"])
-        ema=float(last["ema200"]) if pd.notna(last["ema200"]) else price
-        diff=(price/ema-1)*100 if ema>0 else 0.0
-        low10=float(d["low"].tail(10).min()); rebound=(price/low10-1)*100 if low10>0 else 0.0
-        rsi=float(last["rsi"]) if pd.notna(last["rsi"]) else 50.0
-        vol_base=float(d["volume"].tail(30).mean()) if len(d)>=30 else 0.0
-        vol_recent=float(d["volume"].tail(5).mean()) if len(d)>=5 else 0.0
-        vr=vol_recent/vol_base if vol_base>0 else 0.0
-        if not (BOTTOM_MIN_DIFF<=diff<=BOTTOM_MAX_DIFF): return None
-        if not (BOTTOM_RSI_RANGE[0]<=rsi<=BOTTOM_RSI_RANGE[1]): return None
-        if rebound<BOTTOM_MIN_REBOUND or vr<BOTTOM_MIN_VOL_RATIO: return None
-        grade=r.get("grade","C")
-        r.update(diff=round(diff,1),rsi=round(rsi,1),rebound=round(rebound,2),vol_ratio=round(vr,2),
-                 severity={"A":"فرصة قوية وفق v11 Dual","B":"فرصة جيدة وفق v11 Dual","C":"مراقبة عالية المخاطر"}.get(grade,"مراقبة"))
+        res=get_analysis(sym)
+        if not res or not res.get("lv"): return None
+        d=sys_add_ind(res["df"]); last=d.iloc[-1]; price=float(res["price"])
+        e200=float(last["s_ema200"]); diff=(price/e200-1)*100 if e200>0 else 0.0
+        low6=float(d["low"].tail(6).min()); rebound=(price/low6-1)*100 if low6>0 else 0.0
+        rv=float(last["s_rvol"]) if np.isfinite(last["s_rvol"]) else 0.0
+        if not (-8.0<=diff<=0.0) or rebound<BOTTOM_MIN_REBOUND or rv<BOTTOM_MIN_VOL_RATIO: return None
+        lv=sys_levels(price,1,float(last["s_atr"]))
+        r=dict(sym=sym,side=1,price=price,grade="C",score=float(res.get("score",0) or 0),reasons=list(res.get("reasons") or []),
+               warnings=list(res.get("warnings") or []),ai_kind="potential_reversal",entry=lv["entry"],sl=lv["sl"],df=res.get("df"),
+               opportunity=False,tps=[float(x["px"]) for x in lv["tps"]])
+        rsi=float(res.get("rsi") or 50.0)
+        r.update(diff=round(diff,1),rsi=round(rsi,1),rebound=round(rebound,2),vol_ratio=round(rv,2),
+                 severity="مراقبة فقط: بانتظار إغلاق 4H فوق EMA200 + اختراق قمة 20 شمعة بحجم")
         return r
     except Exception: return None
 
 def short_radar(sym):
-    """Radar: confirmed-grade SHORT from the v11 Dual engine."""
+    """Radar: confirmed SHORT opportunity from the S_keltner system."""
     r=_ai_radar_result(sym,"short_opportunity")
-    if not r or r["side"]!=-1 or not _grade_ok(r.get("grade","C")): return None
+    if not r or r["side"]!=-1 or not r.get("opportunity") or not _grade_ok(r.get("grade","C")): return None
     try:
         d=r["df"]; last=d.iloc[-1]
         r["rsi"]=round(float(last["rsi"]),1) if pd.notna(last["rsi"]) else 50.0
@@ -1315,10 +1285,10 @@ def short_radar(sym):
     except Exception: return None
 
 def alpha_radar(sym):
-    """Radar: confirmed-grade LONG on a non-major coin that is also up over 7 days."""
+    """Radar: confirmed LONG (L_vol_break) opportunity on a non-major coin that is also up over 7 days."""
     if sym in ALPHA_MAJORS_EXCLUDE: return None
     r=_ai_radar_result(sym,"alpha_opportunity")
-    if not r or r["side"]!=1 or not _grade_ok(r.get("grade","C")): return None
+    if not r or r["side"]!=1 or not r.get("opportunity") or not _grade_ok(r.get("grade","C")): return None
     try:
         d=get_candles(sym,"1d",60,ttl=600,min_bars=30)
         if d is None or len(d)<30: return None
@@ -1743,331 +1713,226 @@ def _ai_usage_write(state):
 
 
 
-def v10_levels(price,side,atr,atr_1h=None,params=None):
-    """ATR-smart stop + R-based targets (adaptive to each coin's volatility).
-
-    STOP (best practical design for dual systems + your leverage):
-      1) Base = stop_k × ATR(4H)   → long default 3.0× · short default 2.5×
-      2) Floor = max(1.2% of price, 0.75×ATR)  → never inside noise
-      3) Cap  = 3.0% of price                 → safe with 10–20× leverage
-      4) Trail still uses trail_k × ATR after 0.5R (live management)
-
-    TARGETS (scale with the actual stop = 1R):
-      TP1 = 1.0R · TP2 = 1.6R · TP3 = 2.4R · TP4 = 3.2R
-      each target hard-capped at 12% from entry so nothing absurd appears.
-    """
-    prm = params or v10_params()
-    price = float(price)
-    side = int(side)
-    atr = float(atr) if atr is not None and np.isfinite(atr) and float(atr) > 0 else price * 0.01
-
-    # Slightly tighter than pure research (4/3) — better for 10–20× leverage
-    stop_k = float(prm.get("long_stop_k", 3.0)) if side == 1 else float(prm.get("short_stop_k", 2.5))
-    trail_k = float(prm.get("long_trail_k", 5.0)) if side == 1 else float(prm.get("short_trail_k", 4.0))
-
-    SL_MIN_PCT, SL_MAX_PCT = 0.012, 0.030
-    raw = atr * stop_k
-    floor = max(price * SL_MIN_PCT, 0.75 * atr)
-    risk = max(floor, min(price * SL_MAX_PCT, raw))
-
-    # R-multiples of the real stop distance
-    rr_steps = (1.0, 1.6, 2.4, 3.2)
-    fracs = (0.30, 0.25, 0.25, 0.20)
-    tps = []
-    for r_mult, frac in zip(rr_steps, fracs):
-        dist = risk * r_mult
-        if dist / price > 0.12:  # hard cap 12% from entry
-            break
-        tps.append({
-            "px": price + side * dist,
-            "pct": round(100 * dist / price, 2),
-            "frac": frac,
-            "hit": False,
-            "src": "V11_ATR_R",
-        })
-    if not tps:
-        dist = min(risk, price * 0.12)
-        tps = [{"px": price + side * dist, "pct": round(100 * dist / price, 2),
-                "frac": 1.0, "hit": False, "src": "V11_ATR_R"}]
-
-    return {
-        "entry": price,
-        "sl": price - side * risk,
-        "risk": risk,
-        "atr": atr,
-        "stop_k": stop_k,
-        "trail_k": trail_k,
-        "tps": tps,
-    }
-
-
-def _v10_trigger_mask(m15):
-    """Kept for compatibility with older backtest helpers; dual systems use 4H signals."""
-    prior_hi = m15["high"].shift(1).rolling(20).max()
-    prior_lo = m15["low"].shift(1).rolling(20).min()
-    o, h, l, c = m15["open"], m15["high"], m15["low"], m15["close"]
-    rv = m15["rvol"].fillna(0)
-    low_sweep = (l < prior_lo) & (c > prior_lo) & (c > o)
-    high_sweep = (h > prior_hi) & (c < prior_hi) & (c < o)
-    brk_up = (c > prior_hi) & (rv >= 1.15)
-    brk_dn = (c < prior_lo) & (rv >= 1.15)
-    return low_sweep | brk_up | high_sweep | brk_dn
-
-
-def _ensure_dual_indicators(df):
-    """Add indicators required by L_vol_break / S_keltner if missing."""
-    need = ("ema200" not in df.columns or "atr" not in df.columns or
-            "rvol" not in df.columns or "kc_dn" not in df.columns)
-    if not need:
-        return df
-    d = add_indicators(df, 100)
-    # Donchian 20 (shifted = prior highest/lowest)
-    d["dc_h20"] = d["high"].rolling(20).max().shift(1)
-    d["dc_l20"] = d["low"].rolling(20).min().shift(1)
-    # Keltner channel (SMA20 ± 2×ATR)
-    mid = d["close"].rolling(20).mean()
-    d["kc_up"] = mid + 2.0 * d["atr"]
-    d["kc_dn"] = mid - 2.0 * d["atr"]
-    # ATR percentile rank (0–1) over 100 bars — same as research atr_rank
-    atr_pct = d["atr"] / d["close"].replace(0, np.nan)
-    d["atr_rank"] = atr_pct.rolling(100, min_periods=30).rank(pct=True)
+# ===================== Ryma SYS: independent LONG / SHORT systems (4H futures) =====================
+# LONG  = L_vol_break : close>EMA200 & close>Donchian20(prev) & RVOL>1.5 & ATR-rank>=0.30
+# SHORT = S_keltner   : close<EMA200 & EMA50<EMA200 & close<(SMA20-2*ATR14) & ATR-rank>=0.50
+# Signal on a CLOSED 4H bar -> entry next bar. No take-profit: exit = hard stop then ATR trailing stop (+ optional time cap).
+# ONE implementation used by: live analysis, radars, tracking, and /bt (sys_replay).
+def sys_add_ind(df):
+    d=df.copy()
+    h=d["high"].astype(float); l=d["low"].astype(float); c=d["close"].astype(float); pc=c.shift(1)
+    tr=pd.concat([h-l,(h-pc).abs(),(l-pc).abs()],axis=1).max(axis=1)
+    d["s_atr"]=tr.ewm(alpha=1/14,adjust=False).mean()
+    d["s_ema50"]=c.ewm(span=50,adjust=False).mean()
+    d["s_ema200"]=c.ewm(span=200,adjust=False).mean()
+    d["s_dch20"]=h.rolling(20).max().shift(1)
+    d["s_kcdn"]=c.rolling(20).mean()-2.0*d["s_atr"]
+    d["s_atr_rank"]=(d["s_atr"]/c).rolling(100).rank(pct=True)
+    vm=d["volume"].astype(float).rolling(20).mean()
+    d["s_rvol"]=d["volume"].astype(float)/vm.replace(0,np.nan)
     return d
 
+def sys_flags(d,prm=None):
+    """Vectorised entry flags (+1 long / -1 short / 0) incl. the volatility filter. Identical rule set live and in /bt."""
+    prm=prm or sys_params(); cl=d["close"].astype(float)
+    L=(cl>d["s_ema200"])&(cl>d["s_dch20"])&(d["s_rvol"]>SYS_RVOL_MIN)&(d["s_atr_rank"]>=SYS_CFG[1]["vol"])
+    S=(cl<d["s_ema200"])&(d["s_ema50"]<d["s_ema200"])&(cl<d["s_kcdn"])&(d["s_atr_rank"]>=SYS_CFG[-1]["vol"])
+    L=L.fillna(False)&bool(prm.get("long",True)); S=S.fillna(False)&bool(prm.get("short",True))
+    return np.where(L.to_numpy(),1,np.where(S.to_numpy(),-1,0))
 
-def _ryma_v10_hybrid_decision(sym, df_1h, df_15m, price, ai_context, params=None):
-    """Ryma v11 Dual Systems (independent long & short).
+def sys_conditions(d,i=-1):
+    """Per-side checklist on bar i (used for opportunity decision and for radar 'how close are we' readings)."""
+    r=d.iloc[i]; c=float(r["close"])
+    f=lambda k: float(r[k]) if np.isfinite(r[k]) else float("nan")
+    e200,e50,dch,kcd,rk,rv=f("s_ema200"),f("s_ema50"),f("s_dch20"),f("s_kcdn"),f("s_atr_rank"),f("s_rvol")
+    ok=lambda x: bool(x) if np.isfinite(x) else False
+    L=[("السعر فوق EMA200",ok(c>e200)),("اختراق قمة 20 شمعة (Donchian)",ok(c>dch)),
+       (f"حجم نسبي > {SYS_RVOL_MIN:g}",ok(rv>SYS_RVOL_MIN)),(f"ترتيب التذبذب ≥ {SYS_CFG[1]['vol']:.2f}",ok(rk>=SYS_CFG[1]["vol"]))]
+    S=[("السعر تحت EMA200",ok(c<e200)),("EMA50 تحت EMA200",ok(e50<e200)),
+       ("إغلاق تحت قناة كلتنر السفلية",ok(c<kcd)),(f"ترتيب التذبذب ≥ {SYS_CFG[-1]['vol']:.2f}",ok(rk>=SYS_CFG[-1]["vol"]))]
+    return {1:L,-1:S},dict(close=c,ema200=e200,ema50=e50,dch20=dch,kcdn=kcd,atr_rank=rk,rvol=rv,atr=f("s_atr"))
 
-    LONG  (L_vol_break):  close > EMA200  AND  close > highest(high,20).shift(1)
-                          AND volume > 1.5× SMA(vol,20)  AND atr_rank >= 0.30
-    SHORT (S_keltner):    close < EMA200  AND  EMA50 < EMA200
-                          AND close < (SMA20 − 2×ATR)  AND atr_rank >= 0.50
+def _sys_clean(p):
+    out=dict(SYS_DEFAULTS); out.update(p or {})
+    out["lev"]=int(out["lev"]); out["cap_h"]=int(out["cap_h"])
+    if not 1<=out["lev"]<=SYS_LEV_MAX: raise ValueError(f"lev must be within 1..{SYS_LEV_MAX}")
+    if out["cap_h"] not in (0,48,72): raise ValueError("cap_h must be 0 (no cap), 48 or 72")
+    out["long"]=bool(out["long"]); out["short"]=bool(out["short"])
+    return out
 
-    Decision is taken on the last CLOSED 4H bar. Opportunity = signal true on that bar.
-    Grade A/B/C reflects strength of confirmation (volume, ADX, lower-TF alignment).
-    """
-    prm = params or v10_params()
-    d4 = (ai_context or {}).get("_df_4h")
-    if d4 is None or len(d4) < 210:
-        raise NoData(f"{sym}: 4H context unavailable")
-    d4 = _ensure_dual_indicators(d4)
-    a = d4.iloc[-1]
-    close = float(a["close"])
-    atr4 = float(a["atr"]) if np.isfinite(a["atr"]) and float(a["atr"]) > 0 else close * 0.01
-    adx4 = float(a["adx"]) if np.isfinite(a.get("adx", np.nan)) else 0.0
-    rvol = float(a["rvol"]) if np.isfinite(a.get("rvol", np.nan)) else 0.0
-    atr_rank = float(a["atr_rank"]) if np.isfinite(a.get("atr_rank", np.nan)) else 0.0
-    ema50 = float(a["ema50"]) if np.isfinite(a["ema50"]) else close
-    ema200 = float(a["ema200"]) if np.isfinite(a["ema200"]) else close
-    dc_h20 = float(a["dc_h20"]) if np.isfinite(a.get("dc_h20", np.nan)) else close
-    kc_dn = float(a["kc_dn"]) if np.isfinite(a.get("kc_dn", np.nan)) else close
+def sys_params(override=None):
+    p=dict(SYS_DEFAULTS)
+    try:
+        with store.lock: p.update(store.data.get("settings",{}).get("sys_params") or {})
+    except Exception: pass
+    if override: p.update(override)
+    try: return _sys_clean(p)
+    except (ValueError,TypeError): return dict(SYS_DEFAULTS)
 
-    # ----- LONG signal (L_vol_break) -----
-    long_regime = close > ema200
-    long_trigger = close > dc_h20
-    long_vol = rvol > 1.5
-    long_vol_filter = atr_rank >= float(prm.get("long_vol", 0.30))
-    long_ok = bool(long_regime and long_trigger and long_vol and long_vol_filter)
+def sys_cap_hours(prm=None): return (prm or sys_params())["cap_h"]
 
-    # ----- SHORT signal (S_keltner) -----
-    short_regime = (close < ema200) and (ema50 < ema200)
-    short_trigger = close < kc_dn
-    short_vol_filter = atr_rank >= float(prm.get("short_vol", 0.50))
-    short_ok = bool(short_regime and short_trigger and short_vol_filter)
+def sys_leverage(stop_pct,prm=None):
+    """Leverage = the user's setting (default 10x, hard max 20x) but never so high that the stop sits beyond
+    SYS_LIQ_FRAC of the liquidation distance (1/lev). A wide ATR stop therefore automatically lowers leverage."""
+    prm=prm or sys_params()
+    cap=int(SYS_LIQ_FRAC/max(float(stop_pct),1e-6))
+    return int(max(1,min(int(prm["lev"]),SYS_LEV_MAX,cap)))
 
-    # Prefer the side that actually fired; if both (rare) prefer the stronger volume side
-    if long_ok and not short_ok:
-        side = 1
-    elif short_ok and not long_ok:
-        side = -1
-    elif long_ok and short_ok:
-        side = 1 if rvol >= 1.5 else -1
-    else:
-        # No confirmed signal → radar / regime bias only
-        side = 1 if close >= ema200 else -1
+def sys_levels(price,side,atr,params=None):
+    """The ONLY place the stop / reference levels / leverage are built (decision, tracking, radars and /bt share it)."""
+    prm=params or sys_params(); cfg=SYS_CFG[int(side)]
+    price=float(price); side=int(side)
+    atr=float(atr) if atr is not None and np.isfinite(atr) and float(atr)>0 else price*0.015
+    risk=cfg["stop"]*atr; stop_pct=risk/price
+    lev=sys_leverage(stop_pct,prm)
+    return {"entry":price,"sl":price-side*risk,"risk":risk,"atr":atr,"stop_pct":round(100*stop_pct,3),
+            "system":cfg["name"],"trail_atr":cfg["trail"],"stop_atr":cfg["stop"],
+            "lev":lev,"margin_pct":round(100*SYS_MARGIN_PCT,2),"notional_pct":round(100*SYS_MARGIN_PCT*lev,1),
+            "cap_risk_pct":round(100*SYS_MARGIN_PCT*lev*stop_pct,2),
+            "tps":[{"px":price+side*risk*r,"pct":round(100*risk*r/price,3),"frac":0.0,"hit":False,"src":"REF"}
+                   for r in SYS_REF_R]}
 
-    opportunity = long_ok or short_ok
 
-    # Optional lower-TF alignment (improves grade, does not invent a signal)
-    confirm_1h = False
-    if df_1h is not None and len(df_1h) >= 50:
-        h1 = add_indicators(df_1h, 100) if "ema50" not in df_1h.columns else df_1h
-        b = h1.iloc[-1]
-        if side == 1:
-            confirm_1h = (float(b["close"]) > float(b["ema50"]) and
-                          float(b.get("macd_hist", 0) or 0) >= 0)
-        else:
-            confirm_1h = (float(b["close"]) < float(b["ema50"]) and
-                          float(b.get("macd_hist", 0) or 0) <= 0)
+def sys_hold_txt(lang="ar"):
+    ch=sys_cap_hours()
+    return ("no time cap" if lang=="en" else "بلا حد زمني") if ch<=0 else (f"{ch}h" if lang=="en" else f"{ch} ساعة")
 
-    score = 0
-    if opportunity:
-        score += 3
-    if (long_ok and long_regime) or (short_ok and short_regime):
-        score += 2
-    if confirm_1h:
-        score += 1
-    if adx4 >= 18:
-        score += 1
-    if (side == 1 and rvol >= 2.0) or (side == -1 and atr_rank >= 0.70):
-        score += 1
-    if atr_rank >= (0.40 if side == 1 else 0.60):
-        score += 1
+def sys_info_lines(lv,lang="ar"):
+    """Exit / leverage / capital-risk lines shown on every alert (the systems have NO fixed take-profit)."""
+    if not lv or "lev" not in lv: return []
+    if lang=="en":
+        return [f"🔁 Exit: trailing stop {lv['trail_atr']:g}×ATR after a hard stop {lv['stop_atr']:g}×ATR ({lv['stop_pct']}%) — no fixed target",
+                f"⚙️ Margin {lv['margin_pct']:g}% of capital · leverage {lv['lev']}x · capital at risk at the stop ≈ {lv['cap_risk_pct']}%"]
+    return [f"🔁 الخروج: وقف متحرك {lv['trail_atr']:g}×ATR بعد وقف أولي {lv['stop_atr']:g}×ATR ({lv['stop_pct']}%) — بلا هدف ثابت",
+            f"⚙️ الهامش {lv['margin_pct']:g}% من رأس المال · الرافعة {lv['lev']}x · خسارة رأس المال عند الوقف ≈ {lv['cap_risk_pct']}%"]
 
-    if opportunity:
-        grade = "A" if score >= 8 else "B"
-    else:
-        grade = "C"
+def sys_ref_lines(lv,n=2,lang="ar"):
+    lab="Ref level" if lang=="en" else "مستوى مرجعي"
+    return [f"📍 {lab} {i}: <code>{fmt(tp['px'])}</code>" for i,tp in enumerate((lv.get("tps") or [])[:n],1)]
 
-    reasons = []
-    warnings = []
-    if side == 1:
-        reasons.append(f"LONG L_vol_break: regime={long_regime} break={long_trigger} rvol={rvol:.2f} atr_rank={atr_rank:.2f}")
-        if not long_regime:
-            warnings.append("السعر تحت EMA200 — لا شراء")
-        if not long_trigger:
-            warnings.append("لا اختراق أعلى قمة 20 شمعة 4H")
-        if not long_vol:
-            warnings.append("الحجم < 1.5× المتوسط — اختراق ضعيف")
-        if not long_vol_filter:
-            warnings.append(f"تقلب منخفض (atr_rank={atr_rank:.2f} < 0.30)")
-    else:
-        reasons.append(f"SHORT S_keltner: regime={short_regime} kc_break={short_trigger} atr_rank={atr_rank:.2f}")
-        if not short_regime:
-            warnings.append("ترند هابط غير مؤكد (EMA50/EMA200)")
-        if not short_trigger:
-            warnings.append("لا كسر قناة كيلتنر السفلية")
-        if not short_vol_filter:
-            warnings.append(f"تقلب منخفض للبيع (atr_rank={atr_rank:.2f} < 0.50)")
-
-    if not opportunity:
-        warnings.append("ليست فرصة مؤكدة (درجة C): رادار مراقبة فقط")
-    if not confirm_1h and opportunity:
-        warnings.append("تأكيد 1H ضعيف — راقب الدخول")
-
-    lv = v10_levels(price, side, atr4, None, prm)
-    strategy_name = "L_vol_break" if side == 1 and opportunity else (
-        "S_keltner" if side == -1 and opportunity else "Ryma v11 Dual (radar)")
-    setup = "L_vol_break 4H" if side == 1 else "S_keltner 4H"
-
-    return {
-        "side": side,
-        "grade": grade,
-        "score": score,
-        "opportunity": opportunity,
-        "reasons": reasons,
-        "warnings": warnings,
-        "factors": {
-            "regime_4h": "bullish" if close > ema200 else "bearish",
-            "long_ok": long_ok,
-            "short_ok": short_ok,
-            "confirm_1h": bool(confirm_1h),
-            "adx_4h": round(adx4, 2),
-            "rvol_4h": round(rvol, 2),
-            "atr_rank": round(atr_rank, 3),
-            "stop_k": lv["stop_k"],
-            "trail_k": lv["trail_k"],
-        },
-        "atr": atr4,
-        "atr_1h": None,
-        "lv": lv,
-        "forced": not opportunity,
-        "strategy": strategy_name,
-        "confidence": None,
-        "confidence_type": "not_calibrated",
-        "setup": setup,
-        "invalidation": "إغلاق 4H خلف مستوى الوقف أو كسر التريل",
-    }
-
+def sys_decision(sym,d4,price=None,params=None):
+    """4H decision AS-OF the last closed bar of d4. Returns the same shape the bot's alerts/radars always used."""
+    prm=params or sys_params()
+    if d4 is None or len(d4)<SYS_MIN_BARS: raise NoData(f"{sym}: 4H context unavailable")
+    d=sys_add_ind(d4)
+    flags=sys_flags(d,prm); sig=int(flags[-1])
+    conds,info=sys_conditions(d,-1)
+    nmet={s:sum(1 for _,v in conds[s] if v) for s in (1,-1)}
+    if sig!=0: side=sig
+    elif nmet[1]!=nmet[-1]: side=1 if nmet[1]>nmet[-1] else -1
+    else: side=1 if info["close"]>=info["ema200"] else -1
+    price=float(price) if price and np.isfinite(price) and price>0 else info["close"]
+    opp=bool(sig!=0)
+    base=sym.split("/")[0].upper()
+    weak=base in SYS_CFG[side]["weak"]
+    grade=("B" if weak else "A") if opp else "C"
+    score=int(round(10*nmet[side]/4.0))
+    atr=info["atr"] if np.isfinite(info["atr"]) and info["atr"]>0 else price*0.015
+    lv=sys_levels(price,side,atr,prm)
+    cfg=SYS_CFG[side]
+    reasons=[f"النظام: {cfg['name']} ({'LONG' if side==1 else 'SHORT'}) على 4H"]+[f"{'✅' if v else '❌'} {n}" for n,v in conds[side]]
+    warnings=[]
+    if not opp:
+        warnings.append("ليست فرصة مؤكدة (درجة C): شروط النظام غير مكتملة على آخر شمعة 4H مغلقة — قراءة رادار للمراقبة فقط")
+        if side==1 and np.isfinite(info["dch20"]) and info["close"]>0:
+            warnings.append(f"المسافة إلى اختراق Donchian20: {100*(info['dch20']/info['close']-1):+.2f}%")
+        if side==-1 and np.isfinite(info["kcdn"]) and info["close"]>0:
+            warnings.append(f"المسافة إلى قناة كلتنر السفلية: {100*(info['kcdn']/info['close']-1):+.2f}%")
+    if opp and weak: warnings.append(f"{base} من العملات الضعيفة تاريخياً لنظام {cfg['name']} في أبحاثك؛ الدرجة B")
+    if opp and abs(price-info["close"])>0.75*atr: warnings.append("السعر الحالي ابتعد أكثر من 0.75×ATR عن إغلاق الإشارة؛ راجع الدخول")
+    if opp and lv["lev"]<min(prm["lev"],SYS_LEV_MAX): warnings.append(f"الرافعة خُفّضت إلى {lv['lev']}x لأن الوقف واسع ({lv['stop_pct']}%)")
+    warnings.append(f"مخاطرة رأس المال عند الوقف ≈ {lv['cap_risk_pct']}% (هامش {lv['margin_pct']:g}% × {lv['lev']}x × وقف {lv['stop_pct']}%)")
+    return {"side":side,"grade":grade,"score":score,"opportunity":opp,"reasons":reasons,"warnings":warnings,
+            "factors":{"system":cfg["name"],"conds_met":nmet[side],"conds_total":4,"atr_rank":round(info["atr_rank"],3) if np.isfinite(info["atr_rank"]) else None,
+                       "rvol_4h":round(info["rvol"],2) if np.isfinite(info["rvol"]) else None,
+                       "long_met":nmet[1],"short_met":nmet[-1]},
+            "conds":{s:[(n,bool(v)) for n,v in conds[s]] for s in (1,-1)},
+            "atr":atr,"lv":lv,"forced":not opp,"strategy":f"Ryma {cfg['name']}",
+            "bar_t":int(d4["t"].iloc[-1]),"signal_close":info["close"],
+            "confidence":None,"confidence_type":"not_calibrated",
+            "setup":cfg["name"],"invalidation":"ضرب الوقف أو الوقف المتحرك (لا يوجد هدف ربح ثابت)"}
 
 def _ryma_ai_decision(sym, df, df_1h, df_15m, price, deriv, ai_context):
-    """ONE decision engine: Ryma v11 Dual Systems (L_vol_break + S_keltner on 4H)."""
-    if df is None or len(df) < 60 or not np.isfinite(float(price)) or float(price) <= 0:
-        raise NoData(sym)
-    return _ryma_v10_hybrid_decision(sym, df_1h, df_15m, float(price), ai_context)
+    """ONE decision engine for everything (live scan, radars, golden, spot): the SYS long/short systems."""
+    d4=(ai_context or {}).get("_df_4h")
+    if d4 is None or not np.isfinite(float(price)) or float(price)<=0: raise NoData(sym)
+    return sys_decision(sym,d4,float(price))
 
+def v10_levels(price,side,atr,atr_1h=None,params=None):
+    """Backward-compatible name: now returns the SYS levels."""
+    return sys_levels(price,side,atr,None)
 
 
 def analyze(sym):
-    """Live analysis = Ryma v11 Dual Systems evaluated on the last closed 4H bar.
-    Long = L_vol_break, Short = S_keltner. Lower TFs (1H/15M) used only for grade/context.
-    Entry price = last available futures close (15m for timing reference)."""
-    tf="1h"
-    df_raw=get_candles(sym,tf,450)
-    degraded=bool(df_raw.attrs.get("degraded")); source=df_raw.attrs.get("source","unknown")
-    df_15m=get_candles(sym,"15m",220,ttl=120,min_bars=80)
-    df_4h=get_candles(sym,"4h",260,ttl=180,min_bars=100)           # primary signal timeframe
-    required_frames={"1h":df_raw,"15m":df_15m,"4h":df_4h}
-    frame_sources={tf:frame.attrs.get("source","unknown") for tf,frame in required_frames.items()}
+    """Live analysis = the SYS system evaluated on the last CLOSED 4H futures candle (exactly what /bt replays)."""
+    tf=SYS_TF
+    df_raw=get_candles(sym,tf,SYS_FETCH_BARS,ttl=180,min_bars=SYS_MIN_BARS)
+    source=df_raw.attrs.get("source","unknown")
     def _futures_venue(src):
         if src in ("binance_fut","binance_usdm"): return "binance"
         if src.endswith("_linear_swap"): return src.split("_",1)[0]
         return None
-    venues={tf:_futures_venue(src) for tf,src in frame_sources.items()}
-    non_futures=[tf for tf,frame in required_frames.items()
-                 if frame.attrs.get("market_type")=="spot" or venues[tf] is None]
-    if non_futures or len(set(venues.values()))!=1:
-        raise NoData(f"{sym}: Futures candles unavailable or timeframe venues differ ({frame_sources}); signal withheld")
-    source=frame_sources["1h"]
-    degraded=venues["1h"]!="binance"
+    if df_raw.attrs.get("market_type")=="spot" or _futures_venue(source) is None:
+        raise NoData(f"{sym}: Futures candles unavailable ({source}); signal withheld")
+    degraded=_futures_venue(source)!="binance"
+    now_ms=int(time.time()*1000)
+    df_raw=df_raw[df_raw["t"]+TF_MS[tf]<=now_ms].reset_index(drop=True)
+    if len(df_raw)<SYS_MIN_BARS: raise NoData(f"{sym}: شموع 4H غير كافية ({len(df_raw)}/{SYS_MIN_BARS})")
+    bar_t=int(df_raw["t"].iloc[-1])
+    price=0.0
+    try:
+        pr,_src=live_price(sym,source)
+        if pr and np.isfinite(pr) and pr>0: price=float(pr)
+    except Exception as ex: log.debug("live price unavailable %s: %s",sym,ex)
+    if price<=0: price=float(df_raw["close"].iloc[-1])
+    df=add_indicators(df_raw,100)
     df_d=None
     try:
         daily_frame=get_candles(sym,"1d",260,ttl=300,min_bars=100)
-        if _futures_venue(daily_frame.attrs.get("source","unknown"))==venues["1h"]:
-            df_d=daily_frame
+        if _futures_venue(daily_frame.attrs.get("source","unknown"))==_futures_venue(source): df_d=daily_frame
     except Exception as ex: log.debug("daily Futures context unavailable %s: %s",sym,ex)
-    asof=int(df_15m["t"].iloc[-1])+TF_MS["15m"]
-    df_raw=df_raw[df_raw["t"]+TF_MS["1h"]<=asof].reset_index(drop=True)
-    df_4h=df_4h[df_4h["t"]+TF_MS["4h"]<=asof].reset_index(drop=True)
-    df=add_indicators(df_raw,100)
-    if len(df)<220: raise NoData(f"{sym}: شموع غير كافية للتحليل")
-    price=float(df_15m["close"].iloc[-1]); bar_t=int(df_15m["t"].iloc[-1])
-    if not np.isfinite(price) or price<=0: raise NoData(sym)
     try: deriv=derivatives_snapshot(sym)
     except Exception as ex:
         log.debug("derivatives unavailable %s: %s",sym,ex); deriv={}
-    try: ai_context=adaptive_ai_context(sym,df_raw,df_15m,deriv,primary_df=df)
+    try: ai_context=adaptive_ai_context(sym,df_raw,df_raw,deriv,primary_df=df)
     except Exception as ex:
         log.warning("context partial for %s: %s",sym,ex); ai_context={"notes":["بيانات مشتقات/تدفق غير مكتملة"]}
-    if df_4h is not None and len(df_4h)>=210:
-        ai_context["_df_4h"]=add_indicators(df_4h,100)
-    ai_context["timeframe_stack"]=["4h","1h","15m"]
+    ai_context["_df_4h"]=df_raw
+    ai_context["timeframe_stack"]=["4h"]
     ai_context["regime_1d"]=_ai_regime_from_df(df_d,"1d") if df_d is not None and len(df_d)>55 else None
-    ai_context["regime_4h"]=_ai_regime_from_df(df_4h,"4h") if df_4h is not None else None
-    ai_context["regime_1h"]=_ai_regime_from_df(df_raw,"1h")
-    ai_context["regime_15m"]=_ai_regime_from_df(df_15m,"15m")
-    df_15m_ai=add_indicators(df_15m,50)
-    decision=_ryma_ai_decision(sym,df,df,df_15m_ai,price,deriv,ai_context)
+    ai_context["regime_4h"]=_ai_regime_from_df(df_raw,"4h")
+    decision=_ryma_ai_decision(sym,df,df,df,price,deriv,ai_context)
     side=int(decision["side"]); grade=decision["grade"]; lv=decision["lv"]
     trend=detect_trend(df,len(df)-1); bias_d=daily_bias(add_indicators(df_d,100)) if df_d is not None and len(df_d)>100 else 0
     candle=detect_candle_pattern(df,len(df)-1)
     sr_high,sr_low=find_sr_levels(df); fibs=fib_levels(df)
     patterns=[]; seen=set()
-    for pat_tf in ("1d","4h","1h"):
+    for pat_tf in ("1d","4h"):
         try:
             if pat_tf=="1d":
                 if df_d is None: continue
                 p_df=add_indicators(df_d,100)
-            else:
-                p_df=df if pat_tf==tf else add_indicators(get_candles(sym,pat_tf,300,ttl=600,min_bars=100,preferred_source=source),100)
+            else: p_df=df
             for pat in detect_all_patterns(p_df,pat_tf):
                 if pat.get("name") not in seen: seen.add(pat.get("name")); patterns.append(pat)
         except Exception as ex: log.debug("pattern context %s/%s: %s",sym,pat_tf,ex)
     warnings=list(decision.get("warnings") or [])
     if degraded: warnings.append("مصدر الشموع بديل؛ تحقق من تطابق السعر مع منصة تنفيذك.")
-    warnings.append("القرار من محرك Ryma v11 (نظامان مستقلان: L_vol_break للصعود و S_keltner للهبوط على 4H). ليس نصيحة مالية.")
+    warnings.append("القرار من أنظمة Ryma المستقلة (LONG: L_vol_break / SHORT: S_keltner على 4H) وليس نموذج تعلّم آلي؛ احتمالات ML للمعلومات فقط.")
     opp=bool(decision.get("opportunity"))
-    return dict(sym=sym,tf=tf,exec_tf=V10_EXEC_TF,timeframe_stack=["4h","1h","15m"],df=df,side=side,strategy=decision["strategy"],
+    return dict(sym=sym,tf=tf,exec_tf=SYS_TF,timeframe_stack=["4h"],df=df,side=side,strategy=decision["strategy"],
       rank={"A":2,"B":1,"C":0}.get(grade,0),grade=grade,setup=decision.get("setup",decision["strategy"]),
-      opportunity=opp,ok=1 if opp else 0,total=3,wait=False,forced=not opp,wait_reasons=warnings,
+      opportunity=opp,ok=int(decision["factors"].get("conds_met",0)),total=4,wait=False,forced=not opp,wait_reasons=warnings,
       reasons=decision.get("reasons",[]),warnings=list(dict.fromkeys(warnings)),score=decision.get("score",0),
       confidence=None,confidence_type="not_calibrated",watch=None,trends={"1d":bias_d,"4h":0,"1h":0},
-      lv=lv,price=price,degraded=degraded,source=source,bar_t=bar_t,bar_t_1h=int(df.iloc[-1]["t"]),
+      lv=lv,price=price,degraded=degraded,source=source,bar_t=bar_t,bar_t_1h=bar_t,
       rsi=float(df.iloc[-1]["rsi"]) if pd.notna(df.iloc[-1]["rsi"]) else 50.0,
       macd=float(df.iloc[-1]["macd"]) if pd.notna(df.iloc[-1]["macd"]) else 0.0,
       candle=candle,trend=trend,trend_d=("down" if bias_d==-1 else ("up" if bias_d==1 else "range")),
       sr_high=sr_high[:3],sr_low=sr_low[:3],fibs=fibs,fut_score=0,fut_details=[],patterns=patterns,
-      factor_scores=decision.get("factors",{}),derivatives_status=deriv.get("source_status",{}),
+      factor_scores=decision.get("factors",{}),sys_conds=decision.get("conds"),derivatives_status=deriv.get("source_status",{}),
       ai_context=ai_context,ai_model=RYMA_AI_MODEL,invalidation=decision.get("invalidation",""))
+
 
 def get_analysis(sym,force=False):
     if len(_analysis_cache)>300: _analysis_cache.clear()
@@ -2084,127 +1949,86 @@ def scan_sync(symbols,workers=SCAN_WORKERS):
 
 def _is_shadow(p): return bool(p.get("shadow")) or p.get("setup")=="RADAR"
 
-MAX_HOLD_BARS_BY_TF = {"15m":672, "30m":336, "1h":168, "4h":V10_MAX_HOLD_BARS, "1d":7}
+def sys_cap_bars(tf=None,prm=None):
+    ch=sys_cap_hours(prm)
+    return 10**6 if ch<=0 else max(1,int(ch*3600000//TF_MS[SYS_TF]))
+
+MAX_HOLD_BARS_BY_TF = {"15m":192, "30m":96, "1h":48, "4h":12, "1d":2}
 
 def max_hold_bars(tf, requested=None):
-    """Return a hard-capped holding period: never more than MAX_HOLD_HOURS wall-clock hours."""
-    cap=int(MAX_HOLD_BARS_BY_TF.get(tf, 1))
-    try:
-        wanted=int(requested) if requested is not None else cap
-    except (TypeError, ValueError):
-        wanted=cap
+    """Holding cap in bars. 4H SYS trades follow the sys_params cap (48h default, 72h, or 0 = no cap)."""
+    if tf==SYS_TF:
+        cap=sys_cap_bars()
+    else:
+        cap=int(MAX_HOLD_BARS_BY_TF.get(tf, 1))
+    try: wanted=int(requested) if requested is not None else cap
+    except (TypeError, ValueError): wanted=cap
     return max(1, min(cap, wanted))
 
-def new_trade(sym,tf,side,lv,bar_t,grade,setup,size_pct=0.05,shadow=False,max_hold=None):
+def new_trade(sym,tf,side,lv,bar_t,grade,setup,size_pct=None,shadow=False,max_hold=None):
     created_ms=int(time.time()*1000)
     hold=max_hold_bars(tf,max_hold)
-    expiry_ms=created_ms+min(hold*TF_MS.get(tf,TF_MS.get("4h",14_400_000)),MAX_HOLD_HOURS*60*60*1000)
-    # side-specific trail from research: long 5.0×ATR, short 4.0×ATR
-    trail_k = float(lv.get("trail_k") or (5.0 if side == 1 else 4.0))
-    stop_k = float(lv.get("stop_k") or (4.0 if side == 1 else 3.0))
+    ch=sys_cap_hours()
+    expiry_ms=created_ms+(min(hold*TF_MS.get(tf,TF_MS["4h"]),ch*3600_000) if ch>0 else 365*86400_000)
     return dict(id=f"{sym}-{tf}-{bar_t}"+("-S" if shadow else ""),coin=sym,tf=tf,side=side,grade=grade,setup=setup,
                 entry=lv["entry"],sl=lv["sl"],original_sl=lv["sl"],risk=lv["risk"],shadow=bool(shadow),
-                size_pct=size_pct,tps=[dict(t) for t in lv["tps"]],state="open",
+                size_pct=SYS_MARGIN_PCT if size_pct is None else size_pct,tps=[dict(t) for t in lv["tps"]],state="open",
+                system=lv.get("system","SYS"),trail_atr=lv.get("trail_atr"),lev=lv.get("lev"),margin_pct=lv.get("margin_pct"),
                 wait=0,fill=lv["entry"],ext=lv["entry"],last_mark=None,remaining=1.0,realized=0.0,
                 bars=0,be=False,trail_on=False,mfe=0.0,mae=0.0,max_hold=hold,
-                trail_k=trail_k,stop_k=stop_k,
                 created=created_ms,opened=created_ms,expires_at=expiry_ms,
-                closed=None,next_t=int(bar_t)+TF_MS.get(tf,TF_MS.get("4h",14_400_000)),R=None,result=None)
+                closed=None,next_t=int(bar_t)+TF_MS[tf],R=None,result=None)
 
 def _tighten(side,cur,new): return max(cur,new) if side==1 else min(cur,new)
 
-def trade_cost_r(p):
-    """Round-trip fees + slippage + funding estimate, in R. Same formula for live trades and /bt."""
+def trade_cost_r(p,funding=True):
+    """Round-trip fee+slippage on entry and exit notional (+ optional funding estimate), in R. Live and /bt identical."""
     fill=float(p.get("fill") or p.get("entry") or 0.0); risk=float(p.get("risk") or 0.0)
     if fill<=0 or risk<=0: return 0.0
-    hours=min(float(MAX_HOLD_HOURS),max(0,int(p.get("bars",0)))*TF_MS.get(p.get("tf"),TF_MS.get("4h",14_400_000))/3_600_000)
-    return (2*(FEE+SLIP)+FUNDING_8H*hours/8.0)*fill/risk
+    exit_px=float(p.get("exit_px") or fill)
+    hours=max(0,int(p.get("bars",0)))*TF_MS.get(p.get("tf"),TF_MS["4h"])/3_600_000
+    cost=(fill+exit_px)*(REAL_FEE+REAL_SLIP)
+    if funding: cost+=FUNDING_8H*hours/8.0*fill
+    return cost/risk
 
 def _finish(p,ev,kind):
     p["remaining"],p["state"],p["result"]=0.0,"closed",kind
     p["closed"]=int(time.time()*1000)
+    p["R_nofund"]=round(p["realized"]-trade_cost_r(p,funding=False),4)
     p["R"]=round(p["realized"]-trade_cost_r(p),3); ev.append(dict(kind="DONE")); return ev
 
 def close_at(p,price,kind,ev=None):
     ev=[] if ev is None else ev
+    p["exit_px"]=float(price)
     p["realized"]+=p["remaining"]*p["side"]*(price-p["fill"])/p["risk"]
     ev.append(dict(kind=kind,px=price)); return _finish(p,ev,kind)
 
 def trade_step(p,o,h,l,c,atr):
-    """One closed bar of trade management — research-aligned trailing primary exit.
-
-    Order per bar (conservative):
-      1) Initial / current stop hit  → exit (SL or TRAIL)
-      2) Optional partial TPs (scale-out only; do not change primary path)
-      3) Update extreme (highest high / lowest low since entry)
-      4) Activate trail early (≥0.5R MFE) and ratchet stop with side-specific k
-         Long:  stop = max(stop, extreme − trail_k × ATR)
-         Short: stop = min(stop, extreme + trail_k × ATR)
-      5) Time stop (MAX_HOLD_HOURS)
-
-    Same function is used by the live tracker and by /bt.
-    """
-    ev, s = [], p["side"]
-    if p["state"] not in ("pending", "open"):
-        return ev
-    p["bars"] += 1
-    fill, risk = p["fill"], p["risk"]
-    p["last_mark"] = float(c)
-    fav, adv = (h, l) if s == 1 else (l, h)
-    p["mfe"] = max(p["mfe"], s * (fav - fill) / risk)
-    p["mae"] = max(p["mae"], s * (fill - adv) / risk)
-
-    # 1) Stop hit first (pessimistic)
-    if (s == 1 and l <= p["sl"]) or (s == -1 and h >= p["sl"]):
-        kind = "TRAIL" if p.get("trail_on") else ("BE" if p.get("be") else "SL")
-        stop_px = min(o, p["sl"]) if s == 1 else max(o, p["sl"])  # gap → fill at open
-        return close_at(p, stop_px, kind, ev)
-
-    # 2) Optional partial TPs (informational scale-out; remaining stays on trail)
-    for j, tp in enumerate(p["tps"]):
-        if tp.get("hit"):
-            continue
-        if not ((s == 1 and h >= tp["px"]) or (s == -1 and l <= tp["px"])):
-            break
-        tp["hit"] = True
-        p["realized"] += tp["frac"] * s * (tp["px"] - fill) / risk
-        p["remaining"] -= tp["frac"]
-        ev.append(dict(kind="TP", j=j + 1, px=tp["px"], pct=tp["pct"]))
-    if p["remaining"] <= 1e-9:
-        return _finish(p, ev, "TP")
-
-    # Soft BE once TP1 is touched (lock a tiny buffer; trail still primary)
-    if p["tps"] and p["tps"][0].get("hit") and not p.get("be"):
-        p["sl"] = _tighten(s, p["sl"], fill + s * BE_OFFSET_R * risk)
-        p["be"] = True
-        ev.append(dict(kind="BE_MOVED", px=p["sl"]))
-
-    # 3) Update extreme since entry
-    p["ext"] = max(p["ext"], h) if s == 1 else min(p["ext"], l)
-
-    # 4) Research-style trail: activate as soon as trade is ≥0.5R in favour
-    #    (or after TP1). Side-specific distance from extreme.
-    trail_k = float(p.get("trail_k") or (5.0 if s == 1 else 4.0))
-    if atr and atr > 0 and p["mfe"] >= 0.5:
-        if not p.get("trail_on"):
-            p["trail_on"] = True
-            ev.append(dict(kind="TRAIL_ON", px=p["sl"], k=trail_k))
-        new_trail = p["ext"] - s * trail_k * atr
-        tightened = _tighten(s, p["sl"], new_trail)
-        if tightened != p["sl"]:
-            p["sl"] = tightened
-            ev.append(dict(kind="TRAIL_MOVE", px=p["sl"]))
-
-    # Same-bar re-check after trail/BE move (conservative)
-    if (s == 1 and l <= p["sl"]) or (s == -1 and h >= p["sl"]):
-        kind = "TRAIL" if p.get("trail_on") else ("BE" if p.get("be") else "SL")
-        return close_at(p, float(p["sl"]), kind, ev)
-
-    # 5) Time stop
-    tf_hold = max_hold_bars(p.get("tf"), p.get("max_hold"))
-    if p["bars"] >= tf_hold:
-        return close_at(p, c, "TIME", ev)
+    """One closed bar of SYS trade management (live tracker AND /bt use exactly this).
+    Order: stop first (gap -> fills at open) -> trailing update from the bar's extreme using the bar's ATR -> time cap at close.
+    Reference levels (REF) are informational only: they never close or change the trade."""
+    ev,s=[],p["side"]
+    if p["state"] not in ("pending","open"): return ev
+    p["bars"]+=1; fill,risk=p["fill"],p["risk"]
+    p["last_mark"]=float(c)
+    fav,adv=(h,l) if s==1 else (l,h)
+    p["mfe"]=max(p["mfe"],s*(fav-fill)/risk); p["mae"]=max(p["mae"],s*(fill-adv)/risk)
+    if (s==1 and l<=p["sl"]) or (s==-1 and h>=p["sl"]):
+        kind="TRAIL" if p["trail_on"] else "SL"
+        stop_px=min(o,p["sl"]) if s==1 else max(o,p["sl"])      # a gap through the stop fills at the open
+        return close_at(p,stop_px,kind,ev)
+    p["ext"]=max(p["ext"],h) if s==1 else min(p["ext"],l)
+    for tp in p["tps"]:
+        if not tp.get("hit") and ((s==1 and h>=tp["px"]) or (s==-1 and l<=tp["px"])): tp["hit"]=True   # info only
+    ta=p.get("trail_atr")
+    if ta and atr and atr>0:
+        new=p["ext"]-s*float(ta)*atr
+        if (s==1 and new>p["sl"]) or (s==-1 and new<p["sl"]):
+            p["sl"]=new
+            if (s==1 and new>p["original_sl"]) or (s==-1 and new<p["original_sl"]): p["trail_on"]=True
+    if p["bars"]>=int(p.get("max_bars") or max_hold_bars(p.get("tf"),p.get("max_hold"))): return close_at(p,c,"TIME",ev)
     return ev
+
 
 def fmt(x):
     x=float(x)
@@ -2250,18 +2074,18 @@ def smart_cleanup_trades():
 
 def _trade_expiry_ms(p, now_ms=None):
     now_ms=int(now_ms or time.time()*1000)
-    tf=p.get("tf","15m")
+    tf=p.get("tf",SYS_TF)
     hold=max_hold_bars(tf,p.get("max_hold"))
     created=int(p.get("created") or p.get("opened") or now_ms)
-    tf_duration=TF_MS.get(tf,TF_MS["15m"])
-    hard_deadline=created+MAX_HOLD_HOURS*60*60*1000
-    calculated=min(created+hold*tf_duration,hard_deadline)
-    expiry=int(p.get("expires_at") or calculated)
-    # Clamp old persisted records too: a legacy expiry must never extend beyond MAX_HOLD_HOURS.
-    expiry=min(expiry,hard_deadline,calculated)
+    ch=sys_cap_hours()
+    if tf==SYS_TF and ch<=0:
+        expiry=created+365*86400_000
+    else:
+        hard=created+(ch if ch>0 else MAX_HOLD_HOURS)*3600_000
+        expiry=min(created+hold*TF_MS.get(tf,TF_MS["4h"]),hard)
+        if tf==SYS_TF and p.get("expires_at"): expiry=min(expiry,int(p["expires_at"])) if ch>0 else expiry
     if p.get("expires_at")!=expiry or p.get("max_hold")!=hold:
-        p["expires_at"]=expiry
-        p["max_hold"]=hold
+        p["expires_at"]=expiry; p["max_hold"]=hold
         store.save("signals")
     return expiry
 
@@ -2368,13 +2192,11 @@ def format_trade_card(p,event_kind=None,event_data=None,tier="vip"):
     tps_all=p.get("tps") or []; tps=tps_all[:FREE_TP_COUNT] if tier=="free" else tps_all
     lines=[f"{dot} <b>{coin}/USDT {side_lbl}</b>","",f"{dot} Entry: {fmt(p.get('fill') or p.get('entry') or 0)}",
            f"📡 Source: {display_source(p.get('source','binance_fut'))}"]
-    for i,tp in enumerate(tps,1): lines.append(f"🎯 TP{i}: {fmt(tp['px'])}{'✅' if tp.get('hit') else ''}")
-    if p.get("be") and p.get("trail_on"): lines.append(f"🛑 Trail SL: {fmt(p['sl'])}")
-    elif p.get("be"): lines.append(f"🛑 BE: {fmt(p['sl'])}")
+    for i,tp in enumerate(tps[:2] if tier=="free" else tps,1): lines.append(f"📍 REF{i}: {fmt(tp['px'])}{'✅' if tp.get('hit') else ''}")
+    if p.get("trail_on"): lines.append(f"🛑 Trail SL: {fmt(p['sl'])}")
     else: lines.append(f"🛑 SL: {fmt(p['sl'])}")
-    hits=sum(1 for t in tps if t.get("hit"))
-    if tier=="free": lines+=["",f"📊 الأهداف المحققة: {hits}/{len(tps)}"]
-    else: lines+=["",f"📊 R: {p.get('realized',0.0):+.2f} | TP: {hits}/{len(tps)}"]
+    if p.get("lev"): lines.append(f"⚙️ {p['lev']}x · هامش {float(p.get('margin_pct') or 10):g}% · {p.get('system','')}")
+    if tier!="free": lines+=["",f"📊 R: {p.get('realized',0.0):+.2f}"]
     st=grade_history_stats(p.get("grade"))
     if st and st["n"]>=5: lines.append(f"📊 درجة {p.get('grade','?')}: نجاح تاريخي {st['rate']}% من {st['n']} صفقة")
     if p.get("state")=="closed":
@@ -2475,9 +2297,7 @@ def _format_daily_card(res,side_label,change,volume):
            f"📌 <a href='{cl}'>#{res['sym']}/USDT</a> 👆 اضغط هنا",
            f"📡 {display_source(res.get('source','binance_fut'))}",
            f"➡️ Entry: {fmt(lv['entry'])}"]
-    for i,tp in enumerate(lv["tps"][:DAILY_TP_COUNT],1):
-        lines.append(f"🎯 Target {i}: {fmt(tp['px'])}")
-    lines+=[f"🛑 Stop loss: {fmt(lv['sl'])}",""]
+    lines+=[f"🛑 Stop loss: {fmt(lv['sl'])}"]+[x.replace("<code>","").replace("</code>","") for x in sys_info_lines(lv)]+[""]
     pats=res.get("patterns",[])
     if pats:
         pat_names=" | ".join(
@@ -2490,7 +2310,7 @@ def _format_daily_card(res,side_label,change,volume):
 
 
 def golden_score(sym,debug=False,relaxed=False):
-    """Golden = a CONFIRMED v11 Dual opportunity. Strict: grade A. Relaxed: grade B. Unconfirmed (C) is never golden."""
+    """Golden = a CONFIRMED SYS opportunity. Strict: grade A. Relaxed: grade B. Unconfirmed (C) is never golden."""
     try:
         res=get_analysis(sym)
         if not res or not res.get("lv") or not res.get("opportunity"): return None
@@ -2500,7 +2320,7 @@ def golden_score(sym,debug=False,relaxed=False):
         return dict(sym=sym,side=res["side"],score=rank*100+float(res.get("score",0)),
           reasons=list(res.get("reasons",[]))+list(res.get("warnings",[])),price=res["price"],
           atr=res["lv"].get("atr"),sl=res["lv"]["sl"],tps=[x["px"] for x in res["lv"]["tps"]],
-          risk=res["lv"]["risk"],trend_1d=res.get("trend_d"),trend_4h=res.get("trend"),
+          risk=res["lv"]["risk"],sys_lines=sys_info_lines(res["lv"]),trend_1d=res.get("trend_d"),trend_4h=res.get("trend"),
           change_7d=0,rsi=res.get("rsi"),rvol=None,source=res.get("source"),patterns=res.get("patterns",[]),grade=grade)
     except Exception as ex:
         if debug: return dict(sym=sym,score=0,reasons=[str(ex)[:160]])
@@ -2552,10 +2372,10 @@ def format_golden_post(g,tier="vip"):
         f"🎯 الاتجاه: <b>{side_word}</b>",
         f"💵 الدخول: <code>{fmt(g['price'])}</code>",
         f"🛑 وقف الخسارة: <code>{fmt(g['sl'])}</code>","",
-        "🎯 <b>الأهداف (الأسعار):</b>"]
-    for i,tp in enumerate(g["tps"],1):
-        emoji=["🥇","🥈","🥉","🏅"][i-1]
-        lines.append(f"{emoji} هدف {i}: <code>{fmt(tp)}</code>")
+        "📍 <b>مستويات مرجعية (بلا هدف ثابت — الخروج بوقف متحرك):</b>"]
+    for i,tp in enumerate(g["tps"][:3],1):
+        lines.append(f"📍 مرجع {i}: <code>{fmt(tp)}</code>")
+    lines+=g.get("sys_lines") or []
     lines+=["","━━━━━━━━━━━━━━━━━━━━━",f"🎯 <b>القرار المتوقع: {decision}</b>",
             "","🔍 <b>لماذا الفرصة الذهبية؟</b>"]
     for r in g["reasons"][:8]: lines.append(f"  • {r}")
@@ -2588,11 +2408,8 @@ def build_social_text(res,platform="binance"):
     hashtags=f"#{sym}USDT {tag} #CryptoTrading"
     return (f"{emoji} {sym}/USDT — {side_word}\n\n"
             f"💵 Entry: {fmt(lv['entry'])}\n"
-            f"🎯 TP1: {fmt(lv['tps'][0]['px'])}\n"
-            f"🎯 TP2: {fmt(lv['tps'][1]['px'])}\n"
-            f"🎯 TP3: {fmt(lv['tps'][2]['px'])}\n"
-            f"🎯 TP4: {fmt(lv['tps'][3]['px'])}\n"
-            f"🛑 SL: {fmt(lv['sl'])}\n\n"
+            f"🛑 SL: {fmt(lv['sl'])}\n"
+            f"🔁 Trailing stop {lv['trail_atr']:g}×ATR · {lv['lev']}x · margin {lv['margin_pct']:g}%\n\n"
             f"👉 {trade_link}\n\n"
             f"{hashtags}")
 
@@ -2601,9 +2418,8 @@ def build_copy_post(res):
     side_word="LONG" if side==1 else "SHORT"
     dot="🔵" if side==1 else "🔴"
     lines=[f"{dot} {sym}/USDT {side_word}","",f"{dot} Entry: {fmt(lv['entry'])}"]
-    for i,tp in enumerate(lv["tps"][:4],1):
-        lines.append(f"🎯 TP{i}: {fmt(tp['px'])}")
     lines.append(f"🛑 SL: {fmt(lv['sl'])}")
+    lines.append(f"🔁 Trailing {lv['trail_atr']:g}×ATR · {lv['lev']}x · margin {lv['margin_pct']:g}%")
     grade=res.get("grade","?")
     lines+=["",f"🏆 الدرجة: {grade}"]
     st=grade_history_stats(grade)
@@ -2907,7 +2723,7 @@ def render_tv_chart(df,sym,tf,lv=None,side=0,sr_high=(),sr_low=(),src="Binance F
             tgt=float(p["target"]); e=p["e"]; ys.append(tgt)
             ax.annotate("",xy=(e+11,tgt),xytext=(e,cl[-1]),zorder=7,
                         arrowprops=dict(arrowstyle="-|>",color=col,lw=2.0,ls=(0,(5,3)),shrinkA=0,shrinkB=0))
-            ax.text(e+11.4,tgt,f" TARGET {fmt(tgt)} ",color="white",fontsize=9,fontweight="bold",va="center",ha="left",
+            ax.text(e+11.4,tgt,f" REF {fmt(tgt)} ",color="white",fontsize=9,fontweight="bold",va="center",ha="left",
                     zorder=9,bbox=dict(boxstyle="round,pad=0.3",fc=col,ec="none"),clip_on=False)
         ax_,ay_=p["anchor"]
         arrow="▲" if p["bias"]=="bullish" else ("▼" if p["bias"]=="bearish" else "◆")
@@ -2921,7 +2737,7 @@ def render_tv_chart(df,sym,tf,lv=None,side=0,sr_high=(),sr_low=(),src="Binance F
         zx=n-1
         ax.add_patch(Rectangle((zx,min(e0,tps[0])),12,abs(tps[0]-e0),facecolor=gcol,alpha=0.16,edgecolor="none",zorder=2))
         ax.add_patch(Rectangle((zx,min(e0,sl)),12,abs(sl-e0),facecolor=rcol,alpha=0.16,edgecolor="none",zorder=2))
-        levels=[("ENTRY",e0,"#2962ff","-."),("STOP",sl,rcol,"--")]+[(f"TP{j}",px,gcol,"--") for j,px in enumerate(tps[:4],1)]
+        levels=[("ENTRY",e0,"#2962ff","-."),("STOP",sl,rcol,"--")]+[(f"REF{j}",px,gcol,"--") for j,px in enumerate(tps[:4],1)]
         for name,px,col,ls_ in levels:
             ax.plot([zx-6,zx+12],[px,px],color=col,lw=1.4,ls=ls_,zorder=5); ys.append(px)
     lo_,hi_=min(ys),max(ys)
@@ -3004,7 +2820,7 @@ def render_chart(res,tier="free",published=False):
     n_tps=4
     levels=[("ENTRY",lv["entry"],"#1d4ed8","-."),("STOP",lv["sl"],"#dc2626","--")]
     for j,tp in enumerate(lv["tps"][:n_tps],1):
-        levels.append((f"TP{j}",tp["px"],"#15803d","--"))
+        levels.append((f"REF{j}",tp["px"],"#15803d","--"))
     if res.get("wait"): levels=[]
     for name,px,col,ls in levels: ax.axhline(px,color=col,lw=1.7,ls=ls,zorder=3)
     lo=min([float(df["low"].min())]+[v[1] for v in levels])
@@ -3112,7 +2928,7 @@ def render_pattern_chart(res, tier="free"):
     n_tps=4
     levels=[("ENTRY",lv["entry"],"#5c9dff","-."),("STOP",lv["sl"],"#ff5252","--")]
     for j,tp in enumerate(lv["tps"][:n_tps],1):
-        levels.append((f"TP{j}",tp["px"],"#26a69a","--"))
+        levels.append((f"REF{j}",tp["px"],"#26a69a","--"))
     for name,px,col,ls in levels:
         ax.axhline(px,color=col,lw=1.8,ls=ls,zorder=5); ys.append(px)
     lo,hi=min(ys),max(ys)
@@ -3165,11 +2981,11 @@ def render_trade_card(res,tier="free"):
     w,h=0.27,0.15; xs=[0.07,0.365,0.66]
     box(xs[0],0.40,w,h,"ENTRY",fmt(entry),"#60a5fa")
     box(xs[1],0.40,w,h,"STOP LOSS",fmt(sl),"#ff4d6d")
-    box(xs[2],0.40,w,h,"TARGET 1",fmt(tps[0]["px"]),accent)
-    box(xs[0],0.20,w,h,"TARGET 2",fmt(tps[1]["px"]),accent)
+    box(xs[2],0.40,w,h,"REF 1",fmt(tps[0]["px"]),accent)
+    box(xs[0],0.20,w,h,"REF 2",fmt(tps[1]["px"]),accent)
     if len(tps)>=4:
-        box(xs[1],0.20,w,h,"TARGET 3",fmt(tps[2]["px"]),accent)
-        box(xs[2],0.20,w,h,"TARGET 4",fmt(tps[3]["px"]),accent)
+        box(xs[1],0.20,w,h,"REF 3",fmt(tps[2]["px"]),accent)
+        box(xs[2],0.20,w,h,"REF 4",fmt(tps[3]["px"]),accent)
     ax.text(0.5,0.10,f"R:R  {rr:.1f}:1     ·     GRADE  {grade}     ·     TIMEFRAME  {tf.upper()}",
             ha="center",va="center",color="#e2e8f0",fontsize=14,fontweight="bold",zorder=4)
     ax.text(0.5,0.045,f"Source: {display_source(res.get('source', 'binance_fut'))}  ·  Trading involves risk  ·  Not financial advice",
@@ -3218,12 +3034,10 @@ def caption_core(res,tier="free",lang="ar"):
             f"┃ 📡 Source: {source}",f"┃ 🏆 Grade: {grade}",
             "╰━━━━━━━━━━━━━━━━━━━━━━━╯","",f"💵 Entry: {fmt(lv['entry'])}",
             f"🛑 Stop Loss: {fmt(lv['sl'])}",
-            "⏱ Frames: 4H regime · 1H confirm · 15M execution | Max hold: 48 hours",
+            f"⏱ Frame: 4H · System: {lv.get('system','SYS')} | Max hold: {sys_hold_txt('en')}",
             "📊 Confidence: not calibrated (rule-based grade only)",""]
-        n_tps=4
-        for i,tp in enumerate(lv["tps"][:n_tps],1):
-            emoji="🎯" if i<=2 else "🏆"; lines.append(f"{emoji} Target {i}: {fmt(tp['px'])}")
-        
+        lines+=sys_info_lines(lv,"en")+sys_ref_lines(lv,3,"en")+["(reference levels only — the system exits by trailing stop)"]
+
         if res.get("trendspider_alert"):
             lines.append("🔔 Trigger: TrendSpider · levels validated/calculated by Ryma")
         pats=res.get("patterns",[])
@@ -3266,11 +3080,9 @@ def caption_core(res,tier="free",lang="ar"):
         f"┃ 📡 المصدر: {source}",f"┃ 🏆 الدرجة: {grade}",
         "╰━━━━━━━━━━━━━━━━━━━━━━━╯","",f"💵 الدخول: {fmt(lv['entry'])}",
         f"🛑 وقف الخسارة: {fmt(lv['sl'])}",
-        "⏱ الإطارات: 4س نظام · 1س تأكيد · 15د تنفيذ | أقصى مدة: 48 ساعة",
+        f"⏱ الإطار: 4س · النظام: {lv.get('system','SYS')} | أقصى مدة: {sys_hold_txt()}",
         "📊 الثقة الرقمية غير معايرة؛ الدرجة تقييم قواعدي فقط",""]
-    n_tps=4
-    for i,tp in enumerate(lv["tps"][:n_tps],1):
-        emoji="🎯" if i<=2 else "🏆"; lines.append(f"{emoji} الهدف {i}: {fmt(tp['px'])}")
+    lines+=sys_info_lines(lv)+sys_ref_lines(lv,3)+["(مستويات مرجعية فقط — النظام يخرج بالوقف المتحرك)"]
     if res.get("trendspider_alert"):
         lines.append("🔔 المحفّز: TrendSpider · المستويات يتحقق منها/يحسبها Ryma")
     
@@ -3467,7 +3279,7 @@ def can_track(res):
 
 def track_signal(res,shadow=False):
     sz=RISK_SIZE.get(res["grade"],0.02)
-    tf=res.get("exec_tf") or res["tf"]          # v11 dual systems managed primarily on 4h bars
+    tf=res.get("exec_tf") or res["tf"]          # SYS trades are managed on 4H bars
     p=new_trade(res["sym"],tf,res["side"],res["lv"],res["bar_t"],res["grade"],"RADAR" if shadow else res["setup"],
                 size_pct=sz,shadow=shadow)
     p["source"]=normalize_futures_source(res.get("source","binance_fut"))
@@ -3546,7 +3358,7 @@ def _ts_lines(res):
     if not ta: return []
     nm=str(ta.get("strategy") or "").strip()
     out=["🔔 المحفّز: TrendSpider"+(f" · {nm}" if nm else "")]
-    conf={"full":"✅ تأكيد Ryma: كامل (4H + 1H + 15M)",
+    conf={"full":"✅ تأكيد Ryma: نظام SYS على 4H يؤكد الإشارة",
           "partial":"🟡 تأكيد Ryma: جزئي — الاتجاه متوافق والمحفّز من TrendSpider",
           "none":"⚪ تأكيد Ryma: بدون — إشارة TrendSpider منفردة، خفّض الحجم"}.get(res.get("ts_confirm"))
     if conf: out.append(conf)
@@ -3556,82 +3368,52 @@ def caption_free_ar(res):
     lv=res["lv"]; sym=res["sym"]; side=res["side"]; grade=res.get("grade","C")
     cl=coin_link(sym,res.get("source","binance_fut"))
     word="شراء (LONG)" if side==1 else "بيع (SHORT)"
-    trail_k = (lv.get("trail_k") or (5.0 if side == 1 else 4.0))
     lines=[f"{'🟢' if side==1 else '🔴'} <b>{word}</b> · <a href='{cl}'>#{sym}/USDT</a> 👆",
-           f"{TIER_LABEL.get(grade,grade)}","━━━━━━━━━━━━━━"]
-    if grade == "C":
-        lines += [
-            f"👁 سعر المراقبة: <code>{fmt(lv['entry'])}</code>",
-            f"🛑 إبطال الفكرة: <code>{fmt(lv['sl'])}</code>",
-            "━━━━━━━━━━━━━━",
-            "👁 <b>مراقبة فقط — ليست إشارة دخول</b>",
-            "ادخل فقط بعد تأكيد إشارة 4H (اختراق حجم للصعود أو كسر كيلتنر للهبوط).",
-        ]
-    else:
-        lines += [f"💵 الدخول: <code>{fmt(lv['entry'])}</code>", f"🛑 وقف الخسارة: <code>{fmt(lv['sl'])}</code>"]
-        for i, tp in enumerate(lv["tps"][:FREE_TP_COUNT], 1):
-            lines.append(f"🎯 هدف {i}: <code>{fmt(tp['px'])}</code> ({tp.get('pct', 0):.1f}%)")
-        lines.append("━━━━━━━━━━━━━━")
-        lines.append(f"🔄 تريل حي {trail_k:g}×ATR بعد 0.5R · الأهداف اختيارية")
-    lines += _ts_lines(res)
+           f"{TIER_LABEL.get(grade,grade)} · ⏱ المدة: {sys_hold_txt()}","━━━━━━━━━━━━━━",
+           f"💵 الدخول: <code>{fmt(lv['entry'])}</code>",f"🛑 وقف الخسارة: <code>{fmt(lv['sl'])}</code>"]
+    lines+=sys_info_lines(lv)+sys_ref_lines(lv,2)
+    lines.append("━━━━━━━━━━━━━━")
+    lines+=_ts_lines(res)
     lines.append(f"📡 {display_source(res.get('source','binance_fut'))}")
-    lines += ["", "💎 <b>VIP</b>: صفقات A/B المؤكدة + شارتات + متابعة — للاشتراك تواصل معنا 👇",
-              RISK_WARNING_AR, f"👤 {BRAND}"]
+    if grade=="C":
+        lines+=["","⚠️ <b>مخاطرة أعلى:</b> تأكيد Ryma ضعيف — استخدم نصف حجمك المعتاد أو أقل والتزم بالوقف."]
+    lines+=["","🔄 الوقف يتحرك مع السعر (ATR) ونتابع الصفقة هنا حتى نهايتها (ربحًا أو خسارة).",
+            "","💎 <b>VIP</b>: صفقات A القوية + المستويات المرجعية كاملة + شارتات بنماذج فنية + متابعة لحظية — للاشتراك تواصل معنا 👇",
+            RISK_WARNING_AR,f"👤 {BRAND}"]
     return "\n".join(lines)
 
 def caption_vip_ar(res):
     lv=res["lv"]; sym=res["sym"]; side=res["side"]; grade=res.get("grade","B")
     cl=coin_link(sym,res.get("source","binance_fut"))
     word="🟢 شراء (LONG)" if side==1 else "🔴 بيع (SHORT)"
-    trail_k = (lv.get("trail_k") or (5.0 if side == 1 else 4.0))
-    stop_k = (lv.get("stop_k") or (4.0 if side == 1 else 3.0))
     lines=["╭━━━ 💎 RYMA VIP 💎 ━━━╮",f"┃ 🎯 {word}",f"┃ 📌 <a href='{cl}'>#{sym}/USDT</a> 👆",
            f"┃ {TIER_LABEL.get(grade,grade)}",f"┃ 📡 {display_source(res.get('source','binance_fut'))}",
-           "╰━━━━━━━━━━━━━━━━━━━━━━━╯",""]
-    if grade == "C":
-        lines += [
-            f"👁 مراقبة: <code>{fmt(lv['entry'])}</code>",
-            f"🛑 إبطال: <code>{fmt(lv['sl'])}</code>",
-            "","👁 <b>درجة C — ليست فرصة مؤكدة</b>",
-            "انتظر تأكيد نظام 4H قبل الدخول.",
-        ]
-    else:
-        lines += [
-            f"💵 الدخول: <code>{fmt(lv['entry'])}</code>",
-            f"🛑 وقف الخسارة: <code>{fmt(lv['sl'])}</code> ({stop_k:g}×ATR)",
-        ]
-        for i, tp in enumerate(lv["tps"][:VIP_TP_COUNT], 1):
-            lines.append(f"{'🎯' if i <= 2 else '🏆'} هدف {i}: <code>{fmt(tp['px'])}</code> ({tp.get('pct', 0):.1f}%)")
-        lines += [
-            "",
-            f"⏱ المدة: حتى {MAX_HOLD_HOURS} ساعة (~{MAX_HOLD_HOURS // 24} أيام)",
-            f"🔄 تريل حي {trail_k:g}×ATR بعد 0.5R — الخروج الأساسي بالتريل",
-            "📌 الأهداف أعلاه جزئية اختيارية فقط",
-        ]
-    lines += [""] + _ts_lines(res)
-    why = [str(x) for x in (res.get("reasons") or [])[:3]]
-    if why:
-        lines += ["", "🧭 <b>سبب الفرصة:</b>"] + [f"• {x}" for x in why]
-    pats = res.get("patterns", [])
+           "╰━━━━━━━━━━━━━━━━━━━━━━━╯","",
+           f"💵 الدخول: <code>{fmt(lv['entry'])}</code>",f"🛑 وقف الخسارة: <code>{fmt(lv['sl'])}</code>"]
+    lines+=sys_info_lines(lv)+sys_ref_lines(lv,VIP_TP_COUNT)
+    lines+=["",f"⏱ المدة: {sys_hold_txt()}",
+            "🔄 الإدارة: الوقف الأولي ثم وقف متحرك بالـATR؛ لا أهداف ثابتة (المستويات أعلاه مرجعية)"]
+    lines+=[""]+_ts_lines(res)
+    why=[str(x) for x in (res.get("reasons") or [])[:3]]
+    if why: lines+=["","🧭 <b>سبب الفرصة:</b>"]+[f"• {x}" for x in why]
+    pats=res.get("patterns",[])
     if pats:
-        lines.append("🕯 النموذج: " + " | ".join(
-            f"{p['name']}{'[' + p.get('tf', '').upper() + ']' if p.get('tf') else ''}" for p in pats[:2]))
-    lines += ["", RISK_WARNING_AR, f"👤 {BRAND}"]
+        lines.append("🕯 النموذج: "+" | ".join(f"{p['name']}{'['+p.get('tf','').upper()+']' if p.get('tf') else ''}" for p in pats[:2]))
+    lines+=["",RISK_WARNING_AR,f"👤 {BRAND}"]
     return "\n".join(x for x in lines if x is not None)
 
 def vip_result_teaser(coin,side,e,trade):
     """FREE-channel post about a VIP trade: coin, direction and outcome only (never entry/levels). Losses are always included."""
     k=e["kind"]; n=len(trade.get("tps") or []); hits=sum(1 for t in (trade.get("tps") or []) if t.get("hit"))
     d="🟢 LONG" if side==1 else "🔴 SHORT"
-    if k=="TP": head=f"✅ تحقق الهدف {e.get('j')} من {n}"
-    elif k=="SL": head="🛑 ضربت وقف الخسارة"
-    elif k=="BE": head="🔒 أُغلقت عند التعادل"+(" بعد تأمين جزء من الربح" if hits else "")
+    if k=="SL": head="🛑 ضربت وقف الخسارة"
+    elif k=="BE": head="🔒 أُغلقت عند التعادل"
     elif k=="TRAIL": head="🔁 أُغلقت بالوقف المتحرك"
     else: head="⏱ أُغلقت بانتهاء المدة"
     lines=["💎 <b>نتيجة صفقة VIP</b>","",f"#{coin}/USDT · {d}",head]
     if trade.get("state")=="closed" and trade.get("R") is not None:
-        lines.append(f"📊 النتيجة النهائية: <b>{float(trade['R']):+.2f}R</b> · الأهداف المحققة {hits}/{n}")
-    lines+=["","👀 الدخول والأهداف قبل تحققها تُنشر في VIP فقط — للاشتراك تواصل معنا.",RISK_WARNING_AR]
+        lines.append(f"📊 النتيجة النهائية: <b>{float(trade['R']):+.2f}R</b>")
+    lines+=["","👀 الدخول والمستويات قبل تحققها تُنشر في VIP فقط — للاشتراك تواصل معنا.",RISK_WARNING_AR]
     return "\n".join(lines)
 
 async def _send_photo_safe(bot,chat,data):
@@ -3673,7 +3455,7 @@ async def dispatch_signal(bot,res,admin_copy=True):
 
 def _trendspider_signal(alert):
     """TrendSpider decides direction and timing. Ryma contributes the price, ATR-based levels and a confluence grade:
-    A/B = Ryma's own engine confirms (full) · B/C = direction agrees but no 15M trigger (partial) · C = Ryma neutral/against (none).
+    A/B = the SYS system for that side confirms on 4H (full) · B/C = direction agrees but SYS conditions incomplete (partial) · C = SYS neutral/against (none).
     A confirmed Ryma opportunity in the OPPOSITE direction vetoes the alert."""
     sym=alert["symbol"]; side=int(alert["side"])
     if sym in WEAK_COINS or sym in EXCLUDE_TICKERS: return None
@@ -3685,11 +3467,11 @@ def _trendspider_signal(alert):
         log.info("TrendSpider alert vetoed: Ryma has a confirmed opposite opportunity on %s",sym); return None
     price=float(base["price"]); atr=float(base["lv"].get("atr") or 0.0)
     if price<=0: return None
-    lv=base["lv"] if agree else v10_levels(price,side,atr if atr>0 else None)
+    lv=base["lv"] if agree else sys_levels(price,side,atr if atr>0 else None)
     if agree and base.get("opportunity"):
         grade=base.get("grade","B"); grade=grade if grade in ("A+","A","B") else "B"; confirm="full"
     elif agree:
-        grade="B" if float(base.get("score",0))>=5 else "C"; confirm="partial"
+        grade="B" if float(base.get("score",0))>=7 else "C"; confirm="partial"
     else:
         grade="C"; confirm="none"
     res=dict(base)
@@ -3732,7 +3514,7 @@ def _can_post(r):
     if key in store.data["posted"]: return False
     if recently_posted(r["sym"],6) or in_cooldown(r["sym"]): return False
     act=active_signals()
-    if len(act)>=MAX_OPEN: return False
+    if len(act)>=MAX_OPEN or len(act)>=SYS_MAX_CONCURRENT: return False   # 10% margin each: cap concurrent trades
     return not any(p["coin"]==r["sym"] for p in act)
 
 def _mark_posted(r):
@@ -3755,7 +3537,7 @@ async def run_autopost(bot):
     log.info("run_autopost: بدء المسح")
     syms=await asyncio.to_thread(top_symbols,60)
     results=await asyncio.to_thread(scan_sync,syms[:40])
-    # own scanner: only CONFIRMED opportunities (regime + 1H + fresh 15M trigger); tiering decided by route_tier()
+    # own scanner: only CONFIRMED SYS opportunities (all 4 conditions on the closed 4H bar); tiering decided by route_tier()
     cands=[r for r in results if (r.get("opportunity") or ALLOW_C_POSTS) and _grade_ok(r["grade"])
            and r["sym"] not in WEAK_COINS and r["sym"] not in EXCLUDE_TICKERS]
     today=dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
@@ -3804,7 +3586,7 @@ async def autopost_loop(app):
 
 def render_result_card(coin,tf,side,e,trade):
     kind=e["kind"]
-    titles={"TP":f"TARGET {e.get('j',1)} HIT","SL":"STOP LOSS HIT","BE":"BREAKEVEN EXIT",
+    titles={"TP":"REFERENCE HIT","SL":"STOP LOSS HIT","BE":"BREAKEVEN EXIT",
             "TRAIL":"TRAILING EXIT","TIME":"TIME EXIT"}
     rr=trade.get("R"); closed=trade.get("state")=="closed" and rr is not None
     good=(kind=="TP") or (closed and rr>0)
@@ -4109,17 +3891,16 @@ def recently_posted(sym, hours=6):
 
 
 def predictive_scan(symbols):
-    """Radar of setups that are FORMING: 4H regime aligned and 1H confirmed, but the 15M trigger has not fired yet.
-    The moment the trigger fires the coin becomes an opportunity (autopost), so it leaves this list."""
+    """Radar of setups that are FORMING: 3 of the 4 SYS conditions of a side are met on the last closed 4H bar.
+    The moment the 4th is met on a bar close the coin becomes an opportunity (autopost), so it leaves this list."""
     out=[]
     for sym in symbols:
         try:
             r=get_analysis(sym)
-            if not r or not r.get("lv") or r.get("opportunity"): continue
-            f=r.get("factor_scores") or {}
-            if not (f.get("regime_aligned") and f.get("confirm_1h")): continue
+            if not r or not r.get("lv") or not _sys_forming(r): continue
+            miss=_sys_missing(r)
             out.append(dict(sym=sym,score=float(r.get("score",0)),direction="LONG" if r["side"]==1 else "SHORT",
-              grade=r.get("grade","C"),reasons=["نظام 4H متوافق + تأكيد 1H — بانتظار محفز 15M (سحب سيولة/اختراق بحجم)"]))
+              grade=r.get("grade","C"),reasons=[f"{SYS_CFG[r['side']]['name']}: 3/4 شروط متحققة — الناقص: {', '.join(miss) or '—'}"]))
         except Exception as ex: log.debug("predictive scan %s: %s",sym,ex)
     out.sort(key=lambda x:x["score"],reverse=True)
     return out[:PREDICT_TOP_N]
@@ -4283,1013 +4064,73 @@ def split_trades_by_symbol(trades, tmin=None, tmax=None, ratio=0.65):
     return sorted(train,key=lambda x:x.get("t",0)),sorted(test,key=lambda x:x.get("t",0))
 
 
-def _v10_visible(t1,t4,sig_close):
-    """How many 1H / 4H candles are fully CLOSED at sig_close (candle open time + length <= sig_close). Nothing later is visible."""
-    return (int(np.searchsorted(t1,sig_close-TF_MS["1h"],side="right")),
-            int(np.searchsorted(t4,sig_close-TF_MS["4h"],side="right")))
+# ======================= SYS backtest: replays the SAME live code (sys_flags / sys_levels / trade_step) =======================
+def _sys_frames(sym,years=2.0):
+    """4H linear-futures history (+ warm-up) from one venue. Only the 4H frame is needed by the SYS systems."""
+    years=min(max(float(years),0.1),4.0)
+    bars=int(years*365*6)+SYS_MIN_BARS
+    rows,source=v10_futures_history(sym,"4h",bars,minimum_override=SYS_MIN_BARS+30)
+    raw=_rows_to_df(rows,"4h",bars)
+    if len(raw)<SYS_MIN_BARS+30: raise NoData(f"{sym}: بيانات 4H غير كافية ({len(raw)}/{SYS_MIN_BARS+30})")
+    return raw,normalize_futures_source(source)
 
+def sys_replay(sym,d4,params=None,parity=False):
+    """Replay the LIVE SYS engine on every closed 4H candle.
+    - signal = sys_flags on the closed bar j  (same function as the live decision); entry = open of bar j+1 (+slippage)
+    - stop/levels = sys_levels (same as live); management = trade_step (same as live): stop -> ATR trail -> time cap
+    - one open position per symbol; costs = REAL_FEE+REAL_SLIP per side on entry+exit notional (+ funding estimate as extra column)
+    - parity=True reproduces the research engine.py exactly (entry bar is not stop-tested); default False is stricter: the
+      stop is active from the entry bar itself, as in real life.
+    Returns (trades, data_start_ms, data_end_ms)."""
+    prm=params or sys_params()
+    d=sys_add_ind(d4.reset_index(drop=True)); n=len(d)
+    if n<SYS_MIN_BARS+30: return [],0,0
+    sg=sys_flags(d,prm)
+    t=d["t"].to_numpy(dtype="int64"); o=d["open"].to_numpy(float); h=d["high"].to_numpy(float)
+    l=d["low"].to_numpy(float); c=d["close"].to_numpy(float); a=d["s_atr"].to_numpy(float)
+    step=TF_MS[SYS_TF]; first=SYS_MIN_BARS-1
+    data_start,data_end=int(t[first]),int(t[-1])+step
+    base=sym.split("/")[0].upper(); cap=sys_cap_bars(None,prm)
+    trades=[]; p=None; ent_i=0; ent_fill=0.0
+    def _record(p,k):
+        gross=round(p["realized"],4); side=p["side"]
+        trades.append(dict(coin=sym,sym=sym,t=int(t[ent_i]),signal_t=int(t[ent_i]),exit_t=int(t[k])+step,R=p["R"],R_nofund=p["R_nofund"],gross_R=gross,
+            exit=p["result"],bars=p["bars"],tps=0,cost=round(gross-p["R"],4),grade=p["grade"],score=10,side=side,
+            setup=p["setup"],strategy=f"Ryma {p['setup']}",risk_pct=round(100*p["risk"]/p["fill"],4),hours=p["bars"]*step/3_600_000,
+            entry=p["fill"],exit_px=p.get("exit_px"),sl0=p["original_sl"],lev=p.get("lev"),mae_r=round(p["mae"],3),mfe_r=round(p["mfe"],3),
+            data_start=data_start,data_end=data_end,signal_tf="4h",trigger_tf="4h",regime_tf="4h"))
+    for i in range(1,n):
+        if p is not None:
+            trade_step(p,o[i],h[i],l[i],c[i],a[i])
+            if p["state"]=="closed": _record(p,i); p=None
+        if p is None and i>=max(2,first+1):
+            s=int(sg[i-1])
+            if s!=0 and np.isfinite(a[i-1]) and a[i-1]>0:
+                fill=float(o[i])*(1+REAL_SLIP*s)
+                lv=sys_levels(fill,s,float(a[i-1]),prm)
+                weak=base in SYS_CFG[s]["weak"]
+                p=new_trade(sym,SYS_TF,s,lv,int(t[i-1]),"B" if weak else "A",SYS_CFG[s]["name"])
+                p["max_bars"]=cap; ent_i=i
+                if not parity:                      # strict: the entry bar itself can stop the trade
+                    trade_step(p,o[i],h[i],l[i],c[i],a[i])
+                    if p["state"]=="closed": _record(p,i); p=None
+    return trades,data_start,data_end   # a trade still open at the end of data is not counted
 
-def v10_replay(sym,d4,h1,m15,max_decisions=None,params=None):
-    """Replay Ryma v11 Dual Systems on every CLOSED 4H bar (same engine as live).
-
-    - Signal: L_vol_break (long) / S_keltner (short) on closed 4H only
-    - Entry: open of the NEXT 4H candle (no look-ahead)
-    - Management: trade_step on subsequent 4H bars (trail primary, fixed % TPs optional)
-    - Costs: same trade_cost_r as live (fees + slip + funding estimate)
-    - One open trade per symbol; only confirmed opportunities (grade A/B)
-    Returns (trades, data_start_ms, data_end_ms).
-    """
-    max_decisions = int(max_decisions or BT_MAX_DECISIONS)
-    prm = params or v10_params()
-    d4 = _ensure_dual_indicators(d4)
-    if h1 is not None and len(h1) >= 50 and "ema50" not in h1.columns:
-        h1 = add_indicators(h1, 100)
-    if m15 is not None and len(m15) >= 50 and "atr" not in m15.columns:
-        m15 = add_indicators(m15, 50)
-
-    t4 = d4["t"].to_numpy(dtype="int64")
-    o4 = d4["open"].to_numpy(dtype=float)
-    h4 = d4["high"].to_numpy(dtype=float)
-    l4 = d4["low"].to_numpy(dtype=float)
-    c4 = d4["close"].to_numpy(dtype=float)
-    a4 = d4["atr"].to_numpy(dtype=float)
-    if len(t4) < 220:
-        return [], 0, 0
-
-    # Need enough history for EMA200 + Donchian/Keltner; start after warm-up
-    first = 210
-    if first >= len(t4) - 2:
-        return [], 0, 0
-    data_start, data_end = int(t4[first]), int(t4[-1])
-    trades = []
-    calls = 0
-    next_ok = 0
-    tf_ms = TF_MS.get("4h", 14_400_000)
-
-    for j in range(first, len(t4) - 1):
-        sig_close = int(t4[j]) + tf_ms
-        if sig_close < next_ok:
-            continue
-        calls += 1
-        if calls > max_decisions:
-            break
-
-        # Slice frames as-of this closed 4H bar (no look-ahead)
-        d4_slice = d4.iloc[: j + 1]
-        price = float(c4[j])
-        # Optional 1H context clipped to bars closed at sig_close
-        h1_slice = None
-        if h1 is not None and len(h1) > 50:
-            t1 = h1["t"].to_numpy(dtype="int64")
-            e1 = int(np.searchsorted(t1, sig_close, side="left"))
-            if e1 >= 50:
-                h1_slice = h1.iloc[:e1]
-        m15_slice = None
-        if m15 is not None and len(m15) > 30:
-            t15 = m15["t"].to_numpy(dtype="int64")
-            e15 = int(np.searchsorted(t15, sig_close, side="left"))
-            if e15 >= 30:
-                m15_slice = m15.iloc[:e15]
-
-        try:
-            dec = _ryma_v10_hybrid_decision(
-                sym, h1_slice if h1_slice is not None else d4_slice,
-                m15_slice if m15_slice is not None else d4_slice,
-                price, {"_df_4h": d4_slice}, prm)
-        except NoData:
-            continue
-        if not dec.get("opportunity"):
-            continue
-
-        side = int(dec["side"])
-        entry_i = j + 1
-        fill = float(o4[entry_i])
-        lv = v10_levels(fill, side, dec["atr"], None, prm)
-        p = new_trade(sym, "4h", side, lv, int(t4[j]), dec["grade"], dec.get("setup", "V11"))
-        k = entry_i
-        while k < len(t4) and p["state"] in ("pending", "open"):
-            trade_step(p, o4[k], h4[k], l4[k], c4[k], a4[k])
-            k += 1
-        if p["state"] != "closed":
-            break  # unfinished at end of data — do not count
-        exit_i = k - 1
-        gross = round(p["realized"], 4)
-        strat = dec.get("strategy") or ("L_vol_break" if side == 1 else "S_keltner")
-        trades.append(dict(
-            coin=sym, sym=sym, t=int(t4[entry_i]), signal_t=sig_close,
-            R=p["R"], gross_R=gross, exit=p["result"], bars=p["bars"],
-            tps=sum(1 for x in p["tps"] if x["hit"]), cost=round(gross - p["R"], 4),
-            grade=dec["grade"], score=dec.get("score", 0), side=side,
-            setup=dec.get("setup", "V11"), strategy=strat,
-            risk_pct=round(100 * lv["risk"] / fill, 4),
-            hours=p["bars"] * 4.0,  # 4H bars
-            entry=fill, sl=lv["sl"], tp=[x["px"] for x in lv["tps"]],
-            data_start=data_start, data_end=data_end,
-            signal_tf="4h", trigger_tf="4h", regime_tf="4h",
-        ))
-        # Cooldown after a loss (in 4H bars)
-        cd_bars = int(prm.get("cooldown", 0))
-        next_ok = int(t4[exit_i]) + tf_ms + (cd_bars * tf_ms if p["R"] < 0 else 0)
-    return trades, data_start, data_end
-
-
-
-def _bt_frames(sym,years=1.0):
-    """Legacy long-history loader retained for the optimiser and research tools."""
-    years=min(max(float(years),0.1),3.0)
-    bars={"15m":int(years*365*96)+400,"1h":int(years*365*24)+300,"4h":int(years*365*6)+300}
-    return _bt_frames_bars(sym,bars)
-
-
-def _bt_frames_bars(sym,bars):
-    """Load synchronized linear-futures OHLCV from one venue, with warm-up history."""
-    minimum={"4h":210,"1h":205,"15m":100}
-    frames={}; sources={}; pinned_source=None
-    for tf in ("4h","1h","15m"):
-        rows,source=v10_futures_history(sym,tf,int(bars[tf]),preferred_source=pinned_source)
-        source=normalize_futures_source(source)
-        if pinned_source is None: pinned_source=source
-        elif source!=pinned_source:
-            raise NoData(f"{sym}: mixed Futures venues rejected ({pinned_source} vs {source} on {tf})")
-        raw=_rows_to_df(rows,tf,int(bars[tf]))
-        if len(raw)<minimum[tf]:
-            raise NoData(f"{sym}: بيانات Futures غير كافية لـ {tf} من {source} ({len(raw)}/{minimum[tf]})")
-        frames[tf]=add_indicators(raw,100); sources[tf]=source
-    return frames["4h"],frames["1h"],frames["15m"],", ".join(f"{tf}:{s}" for tf,s in sources.items())
-
-
-def _bt_frames_days(sym,days=60):
-    """Exact recent intraday window plus closed-candle warm-up for 4H/1H indicators."""
-    days=int(min(max(int(days),30),60))
-    # The replay waits for 204 closed 1H and 210 closed 4H candles.
-    # These are warm-up only; the first eligible 15M decision is approximately `days` ago.
-    bars={"15m":days*96+120,"1h":days*24+205,"4h":days*6+212}
-    return _bt_frames_bars(sym,bars)
-
-
-def backtest_symbol(sym, years=1.0, params=None):
-    """Replay the live v11 Dual Systems engine (L_vol_break / S_keltner on 4H) over futures history."""
-    d4,h1,m15,summary=_bt_frames(sym,years)
-    trades,a,b=v10_replay(sym,d4,h1,m15,params=params)
-    for tr in trades: tr["data_source"]=summary
+def backtest_symbol(sym,years=2.0,params=None):
+    raw,source=_sys_frames(sym,years)
+    trades,a,b=sys_replay(sym,raw,params)
+    for tr in trades: tr["data_source"]=source
     if not a: raise NoData(f"{sym}: تاريخ غير كافٍ للتشغيل")
     return trades,a,b
 
-
-V10_GRID=[dict(stop_tf=tf,stop_k=k,min_adx=adx,cooldown=cd,rr=rr)
-          for tf,k in (("15m",1.6),("1h",0.8),("1h",1.2),("1h",1.6))
-          for adx in (0,20,25) for cd in (0,16) for rr in ("base","runner")]
-
-
-def _real_cost_trades(trs):
-    """Same trades re-priced with realistic majors costs (REAL_FEE/REAL_SLIP) instead of the configured conservative ones."""
-    out=[]
-    for x in trs:
-        rp=max(float(x.get("risk_pct") or 0.5),1e-6)/100.0
-        cost=(2*(REAL_FEE+REAL_SLIP)+FUNDING_8H*float(x.get("hours",0))/8.0)/rp
-        out.append(dict(x,R=round(float(x["gross_R"])-cost,4)))
-    return out
-
-
-def v10_optimize(data,grid=None,progress=None):
-    """Walk-forward style grid search on ALREADY LOADED frames: rank by TRAIN only, then report TEST (never used to rank)."""
-    grid=grid or V10_GRID; rows=[]
-    for gi,raw in enumerate(grid):
-        prm=_v10_clean(raw); allt=[]; a=b=None
-        for sym,(d4,h1,m15,_) in data.items():
-            trs,s,e=v10_replay(sym,d4,h1,m15,params=prm)
-            allt+=trs
-            if s: a=s if a is None else min(a,s); b=e if b is None else max(b,e)
-        tr,te=split_trades_by_symbol(allt,a,b,0.65)
-        rows.append(dict(params=prm,train=metrics(tr),test=metrics(te),test_real=metrics(_real_cost_trades(te)),
-                         gross=round(float(np.mean([x["gross_R"] for x in te])),3) if te else 0.0))
-        if progress: progress(gi+1,len(grid))
-    return rows
-
-
-def opt_report(rows,syms,years,errors=None):
-    def fmt_p(p): return f"stop={p['stop_tf']}×{p['stop_k']:g} adx≥{p['min_adx']:g} cd={p['cooldown']} rr={p['rr']}"
-    base=rows[0]
-    elig=[r for r in rows[1:] if r["train"]["n"]>=150 and r["test"]["n"]>=60]
-    elig.sort(key=lambda r:r["train"]["avg"],reverse=True)
-    L=[f"🔬 Optimiser v11 Dual · {len(syms)} عملة · {years:g} سنة · {len(rows)} تركيبة · {BOT_VERSION}",
-       "الترتيب حسب TRAIN فقط. TEST للتحقق ولم يُستعمل في الاختيار.",
-       f"⚠️ {len(rows)} تركيبة = احتمال أن يظهر رابح بالصدفة؛ لا تعتمد إلا ما كان موجباً في TEST بعد التكلفة الواقعية وأعده على فترة/عملات أخرى.","",
-       f"الأساس: {fmt_p(base['params'])}",
-       f"  TRAIN n={base['train']['n']} avg {base['train']['avg']:+}R PF {base['train']['pf']} | TEST n={base['test']['n']} avg {base['test']['avg']:+}R PF {base['test']['pf']}",
-       f"  إجمالي قبل التكلفة (TEST) {base['gross']:+}R | بتكلفة واقعية {base['test_real']['avg']:+}R PF {base['test_real']['pf']}",""]
-    if not elig: L.append("لا توجد تركيبة بعينة كافية (TRAIN≥150 وTEST≥60).")
-    for i,r in enumerate(elig[:6],1):
-        ok=r["test"]["avg"]>0 and r["test"]["pf"]>=1.1 and r["train"]["avg"]>0
-        L.append(f"{i}. {fmt_p(r['params'])}  {'✅ ثابتة' if ok else '❌ لا تصمد في TEST'}")
-        L.append(f"   TRAIN n={r['train']['n']} avg {r['train']['avg']:+}R PF {r['train']['pf']} | TEST n={r['test']['n']} avg {r['test']['avg']:+}R PF {r['test']['pf']} | واقعية {r['test_real']['avg']:+}R")
-    stable=[r for r in elig[:6] if r["test"]["avg"]>0 and r["test"]["pf"]>=1.1 and r["train"]["avg"]>0]
-    L.append("")
-    if stable:
-        p=stable[0]["params"]
-        L.append(f"المقترح (أعلى TRAIN وصامد في TEST):\n/v10set stop_tf={p['stop_tf']} stop_k={p['stop_k']:g} min_adx={p['min_adx']:g} cooldown={p['cooldown']} rr={p['rr']}")
-        L.append("بعد التطبيق أعد /bt على فترة أو عملات مختلفة قبل الاعتماد.")
-    else:
-        L.append("🔴 لا توجد تركيبة موجبة وصامدة: تعديل هذه المعاملات لا يكفي، والمشكلة في المحفز/النظام نفسه وليست في الوقف والأهداف.")
-    if errors: L+=["",f"⚠️ فشل تحميل {len(errors)} عملة: "+", ".join(list(errors)[:6])]
-    return "\n".join(L)
-
-# ======================= الرادارات الأربعة (Radars → Opportunities) =======================
-# المبدأ: كل رادار يقرأ شموعاً مغلقة فقط ويُخرج فرصة كاملة: دخول + وقف هيكلي + 4 أهداف + تقييم.
-# بلا نظر للمستقبل: الإشارة على إغلاق الشمعة t، والدخول عند افتتاح t+1، والقمم/القيعان لا تُرى قبل تأكيدها،
-# وفريم الفلتر الأعلى لا يُرى قبل إغلاقه. كل ما يُنشر يحمل وسم التحقق (موثّق / تجريبي / مرفوض).
-RADAR_TP_FRACS = [0.50, 0.25, 0.15, 0.10]
-RADAR_STOP_PCT = (0.15, 3.0)          # (أدنى, أقصى) وقف الخسارة كنسبة من الدخول — السقف 3% كما في البوت
-RADAR_GRADES = (("A+", 85.0), ("A", 75.0), ("B", 60.0))
-RADAR_FUNDING_8H = 0.0001             # تكلفة تمويل تقديرية لكل 8 ساعات (تُعامل كتكلفة دائماً: متحفظة)
-RADAR_VERDICT_AR = {
-    "validated": "✅ موثّق (اجتاز اختبار OOS بعد التكاليف)",
-    "experimental": "🧪 تجريبي — لم يُثبت إحصائياً بعد",
-    "rejected": "⛔ مرفوض في الباك تست"}
-RADAR_VERDICT_EN = {
-    "validated": "✅ Validated (passed out-of-sample test after costs)",
-    "experimental": "🧪 Experimental — not statistically proven yet",
-    "rejected": "⛔ Rejected in backtest"}
-RADAR_FRAME_TTL = {"15m": 50, "1h": 240, "4h": 600, "1d": 1800}
-
-RADARS = {
-    "liquidity_sweep": dict(
-        cmd="sweep", emoji="🌊", ar="رادار سحب السيولة", en="Liquidity Sweep Radar",
-        tf="15m", frames=("15m", "4h"), min_bars=400, r=(1.5, 2.5, 3.5, 5.0), hold=16, fresh=2, bt_years=0.5,
-        p=dict(htf="4h", htf_ema=50, atr_n=14, pl=3, pr=3, k=3, max_age=96,
-               min_depth=0.10, min_pos=0.60, buf=0.10)),
-    "fvg": dict(
-        cmd="fvg", emoji="🧩", ar="رادار فجوات القيمة العادلة", en="Fair Value Gap Radar",
-        tf="15m", frames=("15m", "1h"), min_bars=300, r=(1.5, 2.5, 3.5, 5.0), hold=16, fresh=2, bt_years=0.5,
-        p=dict(htf="1h", htf_ema=50, atr_n=14, disp=1.0, gmin=0.20, gmax=3.00, max_age=32, buf=0.20)),
-    "hourly_momentum": dict(
-        cmd="momentum", emoji="🚀", ar="رادار زخم الساعة", en="Hourly Momentum Radar",
-        tf="1h", frames=("1h",), min_bars=260, r=(1.5, 2.5, 3.5, 5.0), hold=4, fresh=1, bt_years=2.0,
-        p=dict(move=3.0, vol_win=24, vol_mult=1.5, loc=0.70, atr_n=14, sl_atr=1.5, shorts=True)),
-    "bollinger_pctb_short": dict(
-        cmd="bbshort", emoji="🔻", ar="رادار بولينجر %B (بيع)", en="Bollinger %B Short Radar",
-        tf="4h", frames=("4h",), min_bars=120, r=(1.0, 2.0, 3.0, 4.0), hold=1, fresh=1, bt_years=3.0,
-        p=dict(n=20, k=2.0, rsi_n=14, rsi_min=65.0, pb_hi=1.0, atr_n=14, buf=0.25)),
-}
-RADAR_BY_CMD = {v["cmd"]: k for k, v in RADARS.items()}
-
-
-def radar_label(name, lang="ar"):
-    s = RADARS[name]
-    return f"{s['emoji']} {s['ar'] if lang != 'en' else s['en']}"
-
-
-# ----------------------------------------------------------------- مؤشرات سببية
-def _r_frame(df):
-    """شموع البوت (عمود t بالملي ثانية) -> إطار مفهرس بزمن فتح الشمعة (UTC)."""
-    out = df[["open", "high", "low", "close", "volume"]].astype(float).copy()
-    out.index = pd.DatetimeIndex(pd.to_datetime(df["t"].to_numpy(dtype="int64"), unit="ms", utc=True))
-    return out
-
-
-def _r_atr(d, n=14):
-    pc = d["close"].shift(1)
-    tr = pd.concat([d["high"] - d["low"], (d["high"] - pc).abs(), (d["low"] - pc).abs()], axis=1).max(axis=1)
-    return tr.ewm(alpha=1.0 / n, adjust=False, min_periods=n).mean()
-
-
-def _r_ema(s, n):
-    return s.ewm(span=n, adjust=False, min_periods=n).mean()
-
-
-def _r_rsi(c, n=14):
-    dl = c.diff()
-    up, dn = dl.clip(lower=0.0), -dl.clip(upper=0.0)
-    au = up.ewm(alpha=1.0 / n, adjust=False, min_periods=n).mean()
-    ad = dn.ewm(alpha=1.0 / n, adjust=False, min_periods=n).mean()
-    out = 100.0 - 100.0 / (1.0 + au / ad)
-    out = out.mask((ad == 0) & (au > 0), 100.0)
-    return out.mask((ad == 0) & (au == 0), 50.0)
-
-
-def _r_bb(c, n=20, k=2.0):
-    mid = c.rolling(n, min_periods=n).mean()
-    sd = c.rolling(n, min_periods=n).std(ddof=0)
-    up, lo = mid + k * sd, mid - k * sd
-    w = up - lo
-    return pd.DataFrame({"mid": mid, "up": up, "lo": lo, "pb": (c - lo) / w.where(w > 0)})
-
-
-def _r_pivots(d, left, right, k, max_age):
-    """آخر k قيعان/قمم محورية *مؤكدة* (الأحدث أولاً) كما تُرى عند إغلاق كل شمعة.
-    القمة عند p لا تظهر إلا من الشمعة p+right (لا نظر للمستقبل). الأعمدة lo1..lok و hi1..hik."""
-    h, l = d["high"].to_numpy(float), d["low"].to_numpy(float)
-    n = len(d)
-    lo_hist, hi_hist = [], []
-    out_lo, out_hi = np.full((n, k), np.nan), np.full((n, k), np.nan)
-    for t in range(n):
-        p = t - right
-        if p >= left:
-            if l[p] == l[p - left:p + right + 1].min() and l[p] < l[p - left:p].min():
-                lo_hist.append((p, l[p]))
-            if h[p] == h[p - left:p + right + 1].max() and h[p] > h[p - left:p].max():
-                hi_hist.append((p, h[p]))
-            del lo_hist[:-64], hi_hist[:-64]
-        for hist, out in ((lo_hist, out_lo), (hi_hist, out_hi)):
-            j = 0
-            for idx, lvl in reversed(hist):
-                if t - idx > max_age or j >= k:
-                    break
-                out[t, j] = lvl
-                j += 1
-    cols = {f"lo{j + 1}": out_lo[:, j] for j in range(k)}
-    cols.update({f"hi{j + 1}": out_hi[:, j] for j in range(k)})
-    return pd.DataFrame(cols, index=d.index)
-
-
-def _r_align(base_idx, base_tf, htf_feat, htf_tf):
-    """يُسقط ميزات الفريم الأعلى على شموع الفريم الأساسي بدون نظر للمستقبل:
-    صف الفريم الأعلى لا يُرى إلا بعد إغلاقه (فتح + مدته)."""
-    h = htf_feat.copy()
-    h.index = h.index + pd.Timedelta(milliseconds=TF_MS[htf_tf])
-    target = base_idx + pd.Timedelta(milliseconds=TF_MS[base_tf])
-    out = h.reindex(target, method="ffill")
-    out.index = base_idx
-    return out
-
-
-def _r_resample(df, tf):
-    """يبني فريماً أعلى من شموع أدق (للباك تست). الشموع غير المكتملة تُحذف."""
-    tfms = TF_MS[tf]
-    step = int(np.median(np.diff(df["t"].to_numpy(dtype="int64")[-200:])))
-    need = max(tfms // max(step, 1), 1)
-    b = (df["t"].astype("int64") // tfms) * tfms
-    g = df.groupby(b, sort=True)
-    out = g.agg(open=("open", "first"), high=("high", "max"), low=("low", "min"),
-                close=("close", "last"), volume=("volume", "sum"), n=("t", "count"))
-    out = out[out["n"] >= need].drop(columns="n")
-    out.insert(0, "t", out.index.astype("int64"))
-    return out.reset_index(drop=True)
-
-
-def _r_finish(d, side, stop, score, reason, info, atr):
-    """يوحّد مخرجات الرادارات ويُسقط الإشارات ذات المخاطرة خارج الحدود (قبل الدخول الفعلي)."""
-    c = d["close"]
-    side = pd.Series(side, index=d.index).astype(float).fillna(0.0)
-    pct = (c - stop).abs() / c * 100.0
-    ok = (((side > 0) & (stop < c)) | ((side < 0) & (stop > c))) & pct.between(*RADAR_STOP_PCT)
-    return pd.DataFrame({"side": side.where(ok, 0.0).astype(int), "stop": stop,
-                         "score": score.clip(0, 100).round(1), "reason": reason,
-                         "info": info, "atr": atr}, index=d.index)
-
-
-def _r_info(d, mask, fn):
-    out = pd.Series([None] * len(d), index=d.index, dtype=object)
-    for ts in d.index[np.asarray(mask)]:
-        out[ts] = fn(ts)
-    return out
-
-
-# ----------------------------------------------------------------- 1) سحب السيولة
-def _radar_sweep(d, aux, p, tf):
-    a = _r_atr(d, p["atr_n"])
-    piv = _r_pivots(d, p["pl"], p["pr"], p["k"], p["max_age"])
-    htf = aux[p["htf"]]
-    feat = pd.DataFrame({"c": htf["close"], "e": _r_ema(htf["close"], p["htf_ema"])})
-    al = _r_align(d.index, tf, feat, p["htf"])
-    up, dn = al["c"] > al["e"], al["c"] < al["e"]
-    o, h, l, c = d["open"], d["high"], d["low"], d["close"]
-    rng = (h - l).where(h > l)
-    lo_l = pd.Series(np.nan, index=d.index)
-    hi_l = pd.Series(np.nan, index=d.index)
-    for j in range(1, p["k"] + 1):
-        lv, hv = piv[f"lo{j}"], piv[f"hi{j}"]
-        lo_l = lo_l.where(lo_l.notna(), lv.where((l < lv) & (c > lv)))
-        hi_l = hi_l.where(hi_l.notna(), hv.where((h > hv) & (c < hv)))
-    dep_l, dep_s = (lo_l - l) / a, (h - hi_l) / a
-    pos_l, pos_s = (c - l) / rng, (h - c) / rng
-    long_m = lo_l.notna() & up & (dep_l >= p["min_depth"]) & (pos_l >= p["min_pos"])
-    short_m = hi_l.notna() & dn & (dep_s >= p["min_depth"]) & (pos_s >= p["min_pos"]) & ~long_m
-    side = pd.Series(0, index=d.index)
-    side[long_m], side[short_m] = 1, -1
-    stop = pd.Series(np.nan, index=d.index)
-    stop[long_m] = (l - p["buf"] * a)[long_m]
-    stop[short_m] = (h + p["buf"] * a)[short_m]
-    dep = dep_l.where(long_m, dep_s).fillna(0.0)
-    pos = pos_l.where(long_m, pos_s).fillna(0.0)
-    score = 50.0 + 15.0 * dep.clip(0, 2) + 25.0 * ((pos - p["min_pos"]) / (1 - p["min_pos"])).clip(0, 1)
-    reason = pd.Series(np.where(long_m, f"سحب سيولة تحت قاع محوري ثم إغلاق داخله · 4س فوق EMA{p['htf_ema']}",
-                       np.where(short_m, f"سحب سيولة فوق قمة محورية ثم رفض · 4س تحت EMA{p['htf_ema']}", "")),
-                       index=d.index, dtype=object)
-    info = _r_info(d, long_m | short_m, lambda ts: dict(
-        kind="low" if long_m[ts] else "high", level=float(lo_l[ts] if long_m[ts] else hi_l[ts])))
-    sig = _r_finish(d, side, stop, score, reason, info, a)
-    t_up, t_dn = bool(up.iloc[-1]), bool(dn.iloc[-1])
-    sig.attrs["diag"] = ["فلتر 4س: " + ("صاعد (يسمح بالشراء)" if t_up else ("هابط (يسمح بالبيع)" if t_dn else "غير متاح")),
-                         "لا سحب سيولة مؤكد على آخر شمعة"]
-    return sig
-
-
-# ----------------------------------------------------------------- 2) فجوة القيمة العادلة
-def _radar_fvg(d, aux, p, tf):
-    n = len(d)
-    a = _r_atr(d, p["atr_n"])
-    av = a.to_numpy()
-    o, h, l, c = (d[k].to_numpy(float) for k in ("open", "high", "low", "close"))
-    htf = aux[p["htf"]]
-    feat = pd.DataFrame({"c": htf["close"], "e": _r_ema(htf["close"], p["htf_ema"])})
-    al = _r_align(d.index, tf, feat, p["htf"])
-    up, dn = (al["c"] > al["e"]).to_numpy(), (al["c"] < al["e"]).to_numpy()
-    side, stop, score = np.zeros(n, int), np.full(n, np.nan), np.zeros(n)
-    reason = np.full(n, "", dtype=object)
-    infos = {}
-    gaps = []  # [born, side, bottom, top]
-    for t in range(2, n):
-        at = av[t]
-        if not np.isfinite(at) or at <= 0:
-            continue
-        alive, fired = [], None
-        for g in gaps:
-            born, gs, bot, top = g
-            if t - born > p["max_age"]:
-                continue
-            if gs == 1:
-                if c[t] < bot:
-                    continue
-                if fired is None and l[t] <= top and c[t] > o[t] and c[t] > bot and up[t]:
-                    fired = g
-                    continue
-            else:
-                if c[t] > top:
-                    continue
-                if fired is None and h[t] >= bot and c[t] < o[t] and c[t] < top and dn[t]:
-                    fired = g
-                    continue
-            alive.append(g)
-        gaps = alive
-        if fired is not None:
-            born, gs, bot, top = fired
-            side[t] = gs
-            size = (top - bot) / at
-            if gs == 1:
-                stop[t] = min(bot, l[t]) - p["buf"] * at
-                reason[t] = "إعادة اختبار فجوة صاعدة + شمعة إغلاق صاعدة · 1س فوق EMA%d" % p["htf_ema"]
-            else:
-                stop[t] = max(top, h[t]) + p["buf"] * at
-                reason[t] = "إعادة اختبار فجوة هابطة + شمعة إغلاق هابطة · 1س تحت EMA%d" % p["htf_ema"]
-            score[t] = 60.0 + 15.0 * min(size, 2.0) + 10.0
-            infos[t] = dict(bot=float(bot), top=float(top), born_t=int(d.index[born].value // 10**6))
-        if np.isfinite(av[t - 1]) and abs(c[t - 1] - o[t - 1]) >= p["disp"] * av[t - 1]:
-            if l[t] > h[t - 2] and c[t - 1] > o[t - 1]:
-                gs_ = (l[t] - h[t - 2]) / at
-                if p["gmin"] <= gs_ <= p["gmax"]:
-                    gaps.append([t, 1, h[t - 2], l[t]])
-            elif h[t] < l[t - 2] and c[t - 1] < o[t - 1]:
-                gs_ = (l[t - 2] - h[t]) / at
-                if p["gmin"] <= gs_ <= p["gmax"]:
-                    gaps.append([t, -1, h[t], l[t - 2]])
-    idx = d.index
-    info = pd.Series([infos.get(i) for i in range(n)], index=idx, dtype=object)
-    sig = _r_finish(d, pd.Series(side, index=idx), pd.Series(stop, index=idx), pd.Series(score, index=idx),
-                    pd.Series(reason, index=idx, dtype=object), info, a)
-    sig.attrs["diag"] = ["فلتر 1س: " + ("صاعد" if up[-1] else ("هابط" if dn[-1] else "غير متاح")),
-                         f"فجوات نشطة بانتظار إعادة الاختبار: {len(gaps)}"]
-    return sig
-
-
-# ----------------------------------------------------------------- 3) زخم الساعة
-def _radar_momentum(d, aux, p, tf):
-    o, h, l, c, v = (d[k] for k in ("open", "high", "low", "close", "volume"))
-    a = _r_atr(d, p["atr_n"])
-    ret = (c / c.shift(1) - 1.0) * 100.0
-    va = v.rolling(p["vol_win"], min_periods=p["vol_win"]).mean().shift(1)
-    vr = v / va.where(va > 0)
-    rng = (h - l).where(h > l)
-    pu, pdn = (c - l) / rng, (h - c) / rng
-    long_m = (ret >= p["move"]) & (vr >= p["vol_mult"]) & (pu >= p["loc"])
-    short_m = (ret <= -p["move"]) & (vr >= p["vol_mult"]) & (pdn >= p["loc"])
-    if not p["shorts"]:
-        short_m = short_m & False
-    side = pd.Series(0, index=d.index)
-    side[long_m], side[short_m] = 1, -1
-    stop = pd.Series(np.nan, index=d.index)
-    stop[long_m] = (c - p["sl_atr"] * a)[long_m]
-    stop[short_m] = (c + p["sl_atr"] * a)[short_m]
-    score = 45.0 + 10.0 * (ret.abs() / p["move"]).clip(0, 3) + 8.0 * (vr.fillna(0) / p["vol_mult"]).clip(0, 3)
-    reason = pd.Series(np.where(long_m, f"شمعة ساعة ≥ +{p['move']:g}% مع فوليوم ≥ {p['vol_mult']:g}× وإغلاق قوي",
-                       np.where(short_m, f"شمعة ساعة ≤ -{p['move']:g}% مع فوليوم ≥ {p['vol_mult']:g}× وإغلاق ضعيف", "")),
-                       index=d.index, dtype=object)
-    info = _r_info(d, long_m | short_m, lambda ts: dict(move=float(ret[ts]), vol_ratio=float(vr[ts])))
-    sig = _r_finish(d, side, stop, score, reason, info, a)
-    lr, lv_ = float(ret.iloc[-1]) if np.isfinite(ret.iloc[-1]) else 0.0, float(vr.iloc[-1]) if np.isfinite(vr.iloc[-1]) else 0.0
-    sig.attrs["diag"] = [f"آخر شمعة ساعة: {lr:+.2f}% (الحد ±{p['move']:g}%)", f"الفوليوم: ×{lv_:.1f} (الحد ×{p['vol_mult']:g})"]
-    return sig
-
-
-# ----------------------------------------------------------------- 4) بولينجر %B بيع
-def _radar_bbshort(d, aux, p, tf):
-    o, h, c = d["open"], d["high"], d["close"]
-    bb = _r_bb(c, p["n"], p["k"])
-    pb = bb["pb"]
-    a = _r_atr(d, p["atr_n"])
-    r = _r_rsi(c, p["rsi_n"])
-    short_m = (pb.shift(1) >= p["pb_hi"]) & (pb < p["pb_hi"]) & (c < o) & (r.shift(1) >= p["rsi_min"])
-    side = pd.Series(0, index=d.index)
-    side[short_m] = -1
-    stop = pd.Series(np.nan, index=d.index)
-    stop[short_m] = (pd.concat([h, h.shift(1)], axis=1).max(axis=1) + p["buf"] * a)[short_m]
-    score = 50.0 + (pb.shift(1) - p["pb_hi"]).clip(0, 0.5) * 40.0 + (r.shift(1) - p["rsi_min"]).clip(0, 20)
-    reason = pd.Series(np.where(short_m, "إغلاق سابق فوق باند بولينجر العلوي + RSI مرتفع ثم شمعة رفض هابطة", ""),
-                       index=d.index, dtype=object)
-    info = _r_info(d, short_m, lambda ts: dict(pb_prev=float(pb.shift(1)[ts]), rsi_prev=float(r.shift(1)[ts])))
-    sig = _r_finish(d, side, stop, score, reason, info, a)
-    lp = float(pb.iloc[-1]) if np.isfinite(pb.iloc[-1]) else 0.0
-    lr = float(r.iloc[-1]) if np.isfinite(r.iloc[-1]) else 50.0
-    sig.attrs["diag"] = [f"%B الحالي = {lp:.2f} (يلزم إغلاق ≥ {p['pb_hi']:g} ثم رفض)", f"RSI = {lr:.0f} (يلزم ≥ {p['rsi_min']:g} قبل الرفض)"]
-    return sig
-
-
-_RADAR_FN = {"liquidity_sweep": _radar_sweep, "fvg": _radar_fvg,
-             "hourly_momentum": _radar_momentum, "bollinger_pctb_short": _radar_bbshort}
-
-
-def radar_signals(name, frames):
-    """frames = {tf: شموع البوت}. يرجع إطار إشارات (side/stop/score/reason/info/atr + t بالملي ثانية)
-    على شموع الفريم الأساسي للرادار، أو None إذا البيانات غير كافية."""
-    spec = RADARS[name]
-    base = frames.get(spec["tf"])
-    if base is None or len(base) < spec["min_bars"]:
-        return None
-    for tf in spec["frames"]:
-        if tf != spec["tf"] and (frames.get(tf) is None or len(frames[tf]) < 60):
-            return None
-    d = _r_frame(base)
-    aux = {tf: _r_frame(frames[tf]) for tf in spec["frames"] if tf != spec["tf"]}
-    sig = _RADAR_FN[name](d, aux, spec["p"], spec["tf"])
-    sig["t"] = base["t"].to_numpy(dtype="int64")
-    return sig
-
-
-# ----------------------------------------------------------------- مستويات الصفقة
-def radar_grade(score):
-    for g, th in RADAR_GRADES:
-        if score >= th:
-            return g
-    return "C"
-
-
-def radar_levels(side, entry, stop, atr, r_mults):
-    """مستويات الفرصة بصيغة البوت (4 أهداف بنسب 50/25/15/10). None إن كانت المخاطرة خارج الحدود."""
-    risk = side * (entry - stop)
-    if not (entry > 0 and risk > 0):
-        return None
-    if not (RADAR_STOP_PCT[0] <= risk / entry * 100.0 <= RADAR_STOP_PCT[1]):
-        return None
-    tps = []
-    for k, m in enumerate(r_mults):
-        px = entry + side * risk * m
-        tps.append(dict(px=float(px), pct=round(100 * side * (px - entry) / entry, 2),
-                        frac=RADAR_TP_FRACS[k], hit=False, src="R"))
-    return dict(entry=float(entry), sl=float(stop), risk=float(risk), tps=tps, atr=float(atr or 0.0))
-
-
-def radar_eval(name, frames, price=None):
-    """يقيّم رادارًا واحدًا على آخر شمعة مغلقة.
-    يرجع (opp, diag): opp = dict جاهز للنشر/التتبع، أو None مع diag = أسطر تشرح الحالة."""
-    spec = RADARS[name]
-    sig = radar_signals(name, frames)
-    if sig is None:
-        return None, ["بيانات غير كافية لهذا الرادار"]
-    n = len(sig)
-    lo = max(0, n - spec["fresh"])
-    rows = sig.iloc[lo:]
-    hit = rows[rows["side"] != 0]
-    diag = list(sig.attrs.get("diag", []))
-    if hit.empty:
-        return None, diag
-    row = hit.iloc[-1]
-    side = int(row["side"])
-    pos = sig.index.get_loc(hit.index[-1])
-    ref = float(frames[spec["tf"]]["close"].iloc[pos])          # سعر إغلاق شمعة الإشارة
-    entry = float(price) if price else float(frames[spec["tf"]]["close"].iloc[-1])
-    stop = float(row["stop"])
-    # لا مطاردة: إن ابتعد السعر أكثر من نصف المخاطرة عن نقطة الإشارة فالفرصة انتهت
-    if side * (entry - ref) > 0.5 * abs(ref - stop):
-        return None, diag + ["إشارة منتهية: السعر ابتعد أكثر من نصف المخاطرة عن نقطة الإشارة (لا مطاردة)"]
-    lv = radar_levels(side, entry, stop, float(row["atr"]), spec["r"])
-    if lv is None:
-        return None, diag + ["إشارة ملغاة: السعر الحالي جعل المخاطرة خارج الحدود (0.15%–3%) أو تجاوز الوقف"]
-    score = float(row["score"])
-    opp = dict(radar=name, side=side, tf=spec["tf"], score=score, grade=radar_grade(score),
-               reasons=[x for x in str(row["reason"]).split(" · ") if x], lv=lv,
-               bar_t=int(row["t"]), info=row["info"] if isinstance(row["info"], dict) else {},
-               max_hold=spec["hold"], age_bars=int(n - 1 - sig.index.get_loc(hit.index[-1])))
-    return opp, diag
-
-
-# ======================================================================================================================
-# Strategy lab: backtest-only. These radars are NOT wired to live publishing until /btx proves them on real data.
-# ======================================================================================================================
-def radar_replay(name, frames, max_hold=None):
-    """Replay one radar strategy: signals are causal (verified), entry = open of the NEXT candle of the radar's own
-    timeframe, management = the SAME trade_step as live (partial TPs 50/25/15/10, BE after TP1, trailing after TP2,
-    per-radar bar limit), cost = trade_cost_r (fees + slippage + funding estimate). One open trade per symbol.
-    Returns (trades, data_start_ms, data_end_ms)."""
-    spec = RADARS[name]; tf = spec["tf"]
-    sig = radar_signals(name, frames)
-    if sig is None: return [], 0, 0
-    base = frames[tf]
-    t = base["t"].to_numpy(dtype="int64"); o = base["open"].to_numpy(float); h = base["high"].to_numpy(float)
-    l = base["low"].to_numpy(float); c = base["close"].to_numpy(float)
-    atr_arr = sig["atr"].to_numpy(float)
-    side_arr = sig["side"].to_numpy(int); stop_arr = sig["stop"].to_numpy(float); score_arr = sig["score"].to_numpy(float)
-    hold = int(max_hold or spec["hold"]); step_ms = TF_MS[tf]
-    data_start, data_end = int(t[min(len(t) - 1, spec["min_bars"])]), int(t[-1])
-    trades = []; next_ok = 0
-    for j in range(spec["min_bars"], len(t) - 1):
-        s = int(side_arr[j])
-        if s == 0 or t[j] < next_ok: continue
-        fill = float(o[j + 1]); stop = float(stop_arr[j]); ref = float(c[j])
-        if s * (fill - ref) > 0.5 * abs(ref - stop): continue          # same no-chase rule as radar_eval
-        lv = radar_levels(s, fill, stop, atr_arr[j], spec["r"])
-        if lv is None: continue
-        p = new_trade(name, tf, s, lv, int(t[j]), radar_grade(float(score_arr[j])), name, max_hold=hold)
-        k = j + 1
-        while k < len(t) and p["state"] in ("pending", "open"):
-            trade_step(p, o[k], h[k], l[k], c[k], atr_arr[k] if np.isfinite(atr_arr[k]) else 0.0); k += 1
-        if p["state"] != "closed": break
-        gross = round(p["realized"], 4)
-        trades.append(dict(coin=name, sym=None, t=int(t[j + 1]), signal_t=int(t[j]) + step_ms, R=p["R"], gross_R=gross,
-            exit=p["result"], bars=p["bars"], tps=sum(1 for x in p["tps"] if x["hit"]), cost=round(gross - p["R"], 4),
-            grade=p["grade"], score=float(score_arr[j]), side=s, setup=name, strategy=name,
-            risk_pct=round(100 * lv["risk"] / fill, 4), hours=p["bars"] * step_ms / 3_600_000, entry=fill,
-            data_start=data_start, data_end=data_end))
-        next_ok = int(t[k - 1]) + step_ms
-    return trades, data_start, data_end
-
-
-def _lab_frames(sym, name, years):
-    spec = RADARS[name]; years = min(max(float(years), 0.1), 3.0)
-    per_year = {"15m": 365 * 96, "1h": 365 * 24, "4h": 365 * 6}
-    out = {}
-    for tf in spec["frames"]:
-        n = int(years * per_year[tf]) + 400
-        rows, _ = v10_futures_history(sym, tf, n)
-        raw = _rows_to_df(rows, tf, n)
-        if len(raw) < 100: raise NoData(f"{sym}: بيانات {tf} غير كافية ({len(raw)})")
-        out[tf] = raw
-    return out
-
-
-def lab_many(symbols, name, years=None):
-    """Backtest one radar over many symbols; returns (per, tmin, tmax, errors) like backtest_many."""
-    years = years or RADARS[name]["bt_years"]
-    per, errors, tmin, tmax = {}, {}, None, None
-    for sym in dict.fromkeys(symbols):
-        try:
-            trs, a, b = radar_replay(name, _lab_frames(sym, name, years))
-            for x in trs: x["sym"] = sym; x["coin"] = sym
-            per[sym] = trs
-            if a: tmin = a if tmin is None else min(tmin, a); tmax = b if tmax is None else max(tmax, b)
-        except Exception as ex:
-            errors[sym] = f"{type(ex).__name__}: {str(ex)[:100]}"
-    return per, tmin, tmax, errors
-
-
-def lab_report(name, per, tmin, tmax, errors=None, years=None):
-    spec = RADARS[name]; errors = errors or {}
-    allt = [x for tr in per.values() for x in tr]
-    L = [f"🧪 Strategy Lab · {radar_label(name)} · {len(per)} عملة · {years or spec['bt_years']:g} سنة · {BOT_VERSION}",
-         f"الإطار {spec['tf']} | أهداف R={spec['r']} | حد {spec['hold']} شمعة | دخول عند افتتاح الشمعة التالية | إدارة = trade_step الحي",
-         f"💸 رسوم {FEE*100:.2f}% + انزلاق {SLIP*100:.2f}% لكل جهة + تمويل تقديري. التقسيم TRAIN/TEST زمني لكل عملة."]
-    if not allt:
-        L += ["", "⚠️ لا صفقات في الفترة — لا حكم."]
-    else:
-        tr, te = split_trades_by_symbol(allt, tmin, tmax, 0.65)
-        mt, me = metrics(tr), metrics(te)
-        L += ["", f"TRAIN: n={mt['n']} | WR {mt['wr']}% | PF {mt['pf']} | {mt['total']:+}R | متوسط {mt['avg']:+}R",
-              f"TEST : n={me['n']} | WR {me['wr']}% | PF {me['pf']} | {me['total']:+}R | متوسط {me['avg']:+}R | أقصى تراجع {me['dd']}R"]
-        if te:
-            mr = metrics(_real_cost_trades(te))
-            L.append(f"🧮 قبل التكلفة {np.mean([x['gross_R'] for x in te]):+.3f}R | التكلفة {np.mean([x['cost'] for x in te]):.3f}R | "
-                     f"بتكلفة واقعية {mr['avg']:+}R PF {mr['pf']}")
-            for side, nm in ((1, "BUY"), (-1, "SELL")):
-                sub = [x for x in te if x["side"] == side]
-                if sub:
-                    m = metrics(sub); L.append(f"{nm}: n={m['n']} · WR {m['wr']}% · PF {m['pf']} · {m['total']:+}R")
-        L += ["", f"الحكم: {bt_verdict(mt, me)}"]
-    if errors:
-        L += ["", f"⚠️ فشل {len(errors)} عملة: " + " | ".join(f"{k}: {v[:60]}" for k, v in list(errors.items())[:3])]
-    return "\n".join(L)
-
-
-# ======================================================================================================================
-# Swing lab (backtest-only): low-frequency strategies where costs are small relative to the move.
-# ======================================================================================================================
-SWING_DEFAULTS = dict(don_n=55, exit_n=20, atr_n=20, stop_atr=3.0, ema_n=200, max_hold=250, mom_n=28, hold_days=7, k=3)
-
-def _wilder_np(x, n):
-    return pd.Series(x).ewm(alpha=1.0 / n, adjust=False, min_periods=n).mean().to_numpy()
-
-def trend_replay(d, params=None):
-    """Daily Donchian trend-following, long AND short.
-    Signal on the close of day j: close breaks the prior `don_n`-day high (low) with close above (below) EMA(ema_n).
-    Entry = open of day j+1. Stop = entry -/+ stop_atr*ATR. Exit = intraday stop (fills at the open when gapped),
-    or a close beyond the prior `exit_n`-day low (high) -> exit at the NEXT open, or max_hold. One position at a time.
-    R unit = initial risk. Cost = fees+slippage both ways + funding estimate (trade_cost_r)."""
-    p = dict(SWING_DEFAULTS); p.update(params or {})
-    t = d["t"].to_numpy("int64"); o = d["open"].to_numpy(float); h = d["high"].to_numpy(float)
-    l = d["low"].to_numpy(float); c = d["close"].to_numpy(float); n = len(c)
-    if n < p["ema_n"] + p["don_n"] + 10: return [], 0, 0
-    s = pd.Series
-    hi = s(h).shift(1).rolling(p["don_n"]).max().to_numpy(); lo = s(l).shift(1).rolling(p["don_n"]).min().to_numpy()
-    ex_lo = s(l).shift(1).rolling(p["exit_n"]).min().to_numpy(); ex_hi = s(h).shift(1).rolling(p["exit_n"]).max().to_numpy()
-    pc = np.concatenate([[c[0]], c[:-1]])
-    tr = np.maximum(h - l, np.maximum(np.abs(h - pc), np.abs(l - pc)))
-    atr = _wilder_np(tr, p["atr_n"]); ema = s(c).ewm(span=p["ema_n"], adjust=False, min_periods=p["ema_n"]).mean().to_numpy()
-    first = max(p["ema_n"], p["don_n"]) + 2
-    trades = []; j = first; day = TF_MS["1d"]
-    while j < n - 1:
-        side = 0
-        if np.isfinite(hi[j]) and c[j] > hi[j] and c[j] > ema[j]: side = 1
-        elif np.isfinite(lo[j]) and c[j] < lo[j] and c[j] < ema[j]: side = -1
-        if side == 0 or not np.isfinite(atr[j]) or atr[j] <= 0: j += 1; continue
-        fill = float(o[j + 1]); risk = p["stop_atr"] * float(atr[j]); stop = fill - side * risk
-        if risk / fill > 0.35: j += 1; continue                         # absurd stop (>35% of price): skip
-        k = j + 1; exit_px = None; kind = None
-        while k < n:
-            if (side == 1 and l[k] <= stop) or (side == -1 and h[k] >= stop):
-                exit_px = min(o[k], stop) if side == 1 else max(o[k], stop); kind = "STOP"; break
-            if k - j >= p["max_hold"]: exit_px = float(c[k]); kind = "TIME"; break
-            brk = (side == 1 and np.isfinite(ex_lo[k]) and c[k] < ex_lo[k]) or (side == -1 and np.isfinite(ex_hi[k]) and c[k] > ex_hi[k])
-            if brk and k + 1 < n: exit_px = float(o[k + 1]); kind = "CHANNEL"; k += 1; break
-            k += 1
-        if exit_px is None: break                                       # still open at the end of data: not counted
-        bars = k - j; gross = side * (exit_px - fill) / risk
-        cost = (2 * (FEE + SLIP) + FUNDING_8H * (bars * 24) / 8.0) * fill / risk
-        trades.append(dict(t=int(t[j + 1]), signal_t=int(t[j]) + day, R=round(gross - cost, 4), gross_R=round(gross, 4), cost=round(cost, 4),
-                           exit=kind, bars=bars, side=side, grade="A", tps=0, entry=fill, risk_pct=round(100 * risk / fill, 3),
-                           hours=bars * 24.0, ret_pct=round(100 * side * (exit_px / fill - 1), 3), strategy="trend"))
-        j = k + 1                                                       # flat for the next day at least
-    return trades, int(t[first]), int(t[-1])
-
-
-def xsmom_replay(closes, opens, times, params=None):
-    """Weekly cross-sectional momentum. closes/opens: dict sym -> aligned numpy arrays over the SAME daily dates.
-    Every `hold_days` days (decision at the close of day j) rank symbols by their `mom_n`-day return, go long the top k
-    and short the bottom k; entries at the open of j+1, exits at the open of j+1+hold_days. Funding is charged to longs only.
-    Returns weekly rows: long/short/spread/benchmark net returns in % per week."""
-    p = dict(SWING_DEFAULTS); p.update(params or {})
-    syms = list(closes); n = len(times)
-    if len(syms) < 2 * p["k"] + 2 or n < p["mom_n"] + p["hold_days"] + 5: return []
-    C = np.vstack([closes[s] for s in syms]); O = np.vstack([opens[s] for s in syms])
-    rows = []; j = p["mom_n"]
-    cost_side = 2 * (FEE + SLIP) * 100.0
-    fund_long = FUNDING_8H * (p["hold_days"] * 3) * 100.0
-    while j + 1 + p["hold_days"] < n:
-        mom = C[:, j] / C[:, j - p["mom_n"]] - 1.0
-        ok = np.isfinite(mom) & np.isfinite(O[:, j + 1]) & np.isfinite(O[:, j + 1 + p["hold_days"]]) & (O[:, j + 1] > 0)
-        idx = np.where(ok)[0]
-        if len(idx) >= 2 * p["k"] + 2:
-            order = idx[np.argsort(mom[idx])]
-            shorts, longs = order[:p["k"]], order[-p["k"]:]
-            ret = (O[:, j + 1 + p["hold_days"]] / O[:, j + 1] - 1.0) * 100.0
-            lr = float(np.mean(ret[longs])) - cost_side - fund_long
-            sr = float(np.mean(-ret[shorts])) - cost_side
-            bench = float(np.mean(ret[idx]))
-            rows.append(dict(t=int(times[j + 1]), long=lr, short=sr, spread=0.5 * (lr + sr), bench=bench))
-        j += p["hold_days"]
-    return rows
-
-
-def _swing_stats(x):
-    x = np.asarray(x, float)
-    if len(x) < 2: return dict(n=len(x), mean=0.0, t=0.0, wr=0.0, dd=0.0)
-    sd = float(x.std(ddof=1)); eq = np.cumsum(x)
-    return dict(n=len(x), mean=round(float(x.mean()), 3), t=round(float(x.mean() / (sd / np.sqrt(len(x)))) if sd > 0 else 0.0, 2),
-                wr=round(100 * float((x > 0).mean()), 1), dd=round(float((np.maximum.accumulate(eq) - eq).max()), 1))
-
-
-def swing_data(symbols, years):
-    n = int(min(max(float(years), 0.5), 5.0) * 365) + 300
-    out, errors = {}, {}
-    for sym in dict.fromkeys(symbols):
-        try:
-            rows, _ = v10_futures_history(sym, "1d", n)
-            out[sym] = _rows_to_df(rows, "1d", n)
-        except Exception as ex: errors[sym] = f"{type(ex).__name__}: {str(ex)[:90]}"
-    return out, errors
-
-
-def trend_report(data, errors=None, years=3.0):
-    errors = errors or {}; allt = []; a = b = None; per_sym = {}
-    for sym, d in data.items():
-        trs, s, e = trend_replay(d)
-        for x in trs: x["sym"] = sym; x["coin"] = sym; x["data_start"] = s; x["data_end"] = e
-        allt += trs; per_sym[sym] = trs
-        if s: a = s if a is None else min(a, s); b = e if b is None else max(b, e)
-    L = [f"🧭 Swing Lab · اتجاه يومي (Donchian {SWING_DEFAULTS['don_n']}/{SWING_DEFAULTS['exit_n']} + EMA{SWING_DEFAULTS['ema_n']}) · {len(data)} عملة · {BOT_VERSION}",
-         f"وقف {SWING_DEFAULTS['stop_atr']}×ATR | الخروج: وقف أو كسر قناة {SWING_DEFAULTS['exit_n']} يوم | دخول عند افتتاح اليوم التالي | شراء وبيع",
-         f"💸 رسوم {FEE*100:.2f}% + انزلاق {SLIP*100:.2f}% لكل جهة + تمويل تقديري. TRAIN/TEST زمني لكل عملة."]
-    if not allt: return "\n".join(L + ["", "⚠️ لا صفقات — لا حكم."])
-    tr, te = split_trades_by_symbol(allt, a, b, 0.65); mt, me = metrics(tr), metrics(te)
-    L += ["", f"TRAIN: n={mt['n']} | WR {mt['wr']}% | PF {mt['pf']} | {mt['total']:+}R | متوسط {mt['avg']:+}R",
-          f"TEST : n={me['n']} | WR {me['wr']}% | PF {me['pf']} | {me['total']:+}R | متوسط {me['avg']:+}R | أقصى تراجع {me['dd']}R"]
-    if te:
-        mr = metrics(_real_cost_trades(te))
-        L.append(f"🧮 قبل التكلفة {np.mean([x['gross_R'] for x in te]):+.3f}R | التكلفة {np.mean([x['cost'] for x in te]):.3f}R | بتكلفة واقعية {mr['avg']:+}R PF {mr['pf']}")
-        for side, nm in ((1, "BUY"), (-1, "SELL")):
-            sub = [x for x in te if x["side"] == side]
-            if sub: m = metrics(sub); L.append(f"{nm}: n={m['n']} · WR {m['wr']}% · PF {m['pf']} · {m['total']:+}R · متوسط {m['avg']:+}R")
-        by = sorted(((c, metrics([x for x in te if x["sym"] == c])) for c in {x["sym"] for x in te}), key=lambda z: z[1]["total"])
-        L.append("الأسوأ: " + " | ".join(f"{c} {m['total']:+.1f}R" for c, m in by[:3]) + "  ||  الأفضل: " + " | ".join(f"{c} {m['total']:+.1f}R" for c, m in by[::-1][:3]))
-        # concentration: profits from a handful of trades are fragile
-        Rs = sorted([x["R"] for x in te], reverse=True)
-        if len(Rs) >= 10 and sum(Rs) > 0:
-            L.append(f"🎯 أفضل 10% من الصفقات تمثل {100*sum(Rs[:max(1, len(Rs)//10)])/max(sum(r for r in Rs if r > 0), 1e-9):.0f}% من إجمالي الأرباح")
-    L += ["", f"الحكم: {bt_verdict(mt, me)}"]
-    if errors: L += ["", f"⚠️ فشل {len(errors)} عملة: " + " | ".join(f"{k}: {v[:50]}" for k, v in list(errors.items())[:3])]
-    return "\n".join(L)
-
-
-def xsmom_report(data, errors=None, years=3.0):
-    errors = errors or {}
-    common = None
-    for d in data.values():
-        ts = set(d["t"].tolist()); common = ts if common is None else common & ts
-    if not common or len(data) < 8:
-        return "⚠️ Swing Lab · زخم مقطعي: يحتاج 8 عملات على الأقل بتاريخ مشترك."
-    times = np.array(sorted(common), dtype="int64")
-    closes = {s: d.set_index("t").loc[times, "close"].to_numpy(float) for s, d in data.items()}
-    opens = {s: d.set_index("t").loc[times, "open"].to_numpy(float) for s, d in data.items()}
-    rows = xsmom_replay(closes, opens, times)
-    L = [f"🧭 Swing Lab · زخم مقطعي أسبوعي (ترتيب {SWING_DEFAULTS['mom_n']} يوم، شراء أعلى {SWING_DEFAULTS['k']} وبيع أدنى {SWING_DEFAULTS['k']}) · {len(data)} عملة · {BOT_VERSION}",
-         f"إعادة موازنة كل {SWING_DEFAULTS['hold_days']} أيام | دخول/خروج عند الافتتاح | رسوم+انزلاق للطرفين، والتمويل على الشراء فقط. الأرقام % لكل أسبوع بعد التكلفة."]
-    if len(rows) < 30: return "\n".join(L + ["", f"⚠️ {len(rows)} أسبوعاً فقط — لا حكم."])
-    cut = int(len(rows) * 0.65); tr, te = rows[:cut], rows[cut:]
-    def line(name, key, part): s = _swing_stats([r[key] for r in part]); return f"{name}: أسابيع={s['n']} | متوسط {s['mean']:+}% | t={s['t']} | WR {s['wr']}% | تراجع {s['dd']}%"
-    L += ["", "— TRAIN —", line("شراء الأقوى", "long", tr), line("بيع الأضعف", "short", tr), line("الفرق (محايد للسوق)", "spread", tr), line("المؤشر (كل العملات)", "bench", tr),
-          "— TEST —", line("شراء الأقوى", "long", te), line("بيع الأضعف", "short", te), line("الفرق (محايد للسوق)", "spread", te), line("المؤشر (كل العملات)", "bench", te)]
-    ts_, tt_ = _swing_stats([r["spread"] for r in tr]), _swing_stats([r["spread"] for r in te])
-    if tt_["n"] < 30: verdict = "⚪ عينة TEST صغيرة — لا حكم"
-    elif tt_["mean"] > 0 and tt_["t"] >= 1.5 and ts_["mean"] > 0: verdict = "✅ الفرق موجب ومعنوي في TEST ومتسق مع TRAIN"
-    elif tt_["mean"] > 0 and ts_["mean"] > 0: verdict = "🟡 موجب لكن غير معنوي إحصائياً (t<1.5) — لا يكفي للاعتماد"
-    else: verdict = "🔴 لا ميزة بعد التكلفة"
-    L += ["", f"الحكم (على الفرق المحايد): {verdict}", "ملاحظة: الشراء وحده يتبع اتجاه السوق؛ قارنه دائماً بالمؤشر. المحايد هو الاختبار الحقيقي للميزة."]
-    if errors: L += ["", f"⚠️ فشل {len(errors)} عملة: " + " | ".join(f"{k}" for k in list(errors)[:5])]
-    return "\n".join(L)
-
-
-# ======================================================================================================================
-# Intraday lab (backtest-only): does the previous hour's move predict the next 1-4h, depending on the UTC hour?
-# Hours are chosen on TRAIN only (strict t-stat on per-day cross-sectional means); TEST is never used for selection.
-# ======================================================================================================================
-MAKER_FEE = 0.0002                       # maker fee per side (entry limit order model)
-INTRA_DEFAULTS = dict(holds=(1, 2, 4), zmin=1.0, tmin=3.0, min_days=60, stop_atr=1.5, atr_n=14, vol_span=72,
-                      train_ratio=0.65, maker_through_atr=0.1)
-_HMS = 3_600_000
-
-def _intra_feats(d, p):
-    t = d["t"].to_numpy("int64"); o = d["open"].to_numpy(float); h = d["high"].to_numpy(float)
-    l = d["low"].to_numpy(float); c = d["close"].to_numpy(float); n = len(c)
-    lr = np.diff(np.log(c), prepend=np.log(c[0]))
-    sig = pd.Series(lr).ewm(span=p["vol_span"], adjust=False, min_periods=p["vol_span"]).std().to_numpy()
-    with np.errstate(divide="ignore", invalid="ignore"): z = np.log(c / o) / sig
-    pc = np.concatenate([[c[0]], c[:-1]])
-    tr = np.maximum(h - l, np.maximum(np.abs(h - pc), np.abs(l - pc)))
-    return dict(t=t, o=o, h=h, l=l, c=c, n=n, sig=sig, z=z, atr=_wilder_np(tr, p["atr_n"]), hour=((t // _HMS) % 24).astype(int))
-
-def _intra_valid(f, hold, p):
-    """Signal bar j (closed), entry = open of j+1, exit = close of bar j+hold. Requires gap-free hourly bars."""
-    n = f["n"]
-    if n <= hold + 2: return np.zeros(0, int), np.zeros(0, bool)
-    j = np.arange(n - hold)
-    ok = (np.isfinite(f["z"][j]) & (np.abs(f["z"][j]) > p["zmin"]) & np.isfinite(f["atr"][j]) & (f["atr"][j] > 0)
-          & (f["t"][j + hold] - f["t"][j] == hold * _HMS))
-    return j, ok
-
-def intra_hour_select(feats, hold, cut, params=None):
-    """Per UTC hour: mean of sign(z)*y (y = forward return / (sigma*sqrt(hold)), winsorised) averaged over symbols per day,
-    then a t-stat across days. Only observations whose trade has ENDED before `cut` are used. Returns ({hour: +1 momentum / -1 reversal}, table)."""
-    p = dict(INTRA_DEFAULTS); p.update(params or {})
-    parts = []
-    for f in feats.values():
-        j, ok = _intra_valid(f, hold, p)
-        if len(j) == 0: continue
-        ok = ok & (f["t"][j + hold] + _HMS <= cut)
-        if not ok.any(): continue
-        jj = j[ok]
-        y = np.clip(np.log(f["c"][jj + hold] / f["o"][jj + 1]) / (f["sig"][jj] * np.sqrt(hold)), -5, 5)
-        parts.append(pd.DataFrame(dict(day=f["t"][jj] // 86_400_000, hour=f["hour"][jj], s=np.sign(f["z"][jj]) * y)))
-    if not parts: return {}, {}
-    df = pd.concat(parts); dd = df.groupby(["day", "hour"])["s"].mean().reset_index()
-    g = dd.groupby("hour")["s"].agg(["mean", "std", "count"])
-    tab = {}; dirs = {}
-    for hr, r in g.iterrows():
-        tt = float(r["mean"] / (r["std"] / np.sqrt(r["count"]))) if r["count"] > 2 and r["std"] > 0 else 0.0
-        tab[int(hr)] = dict(mean=float(r["mean"]), t=tt, days=int(r["count"]))
-        if r["count"] >= p["min_days"] and abs(tt) >= p["tmin"]: dirs[int(hr)] = 1 if r["mean"] > 0 else -1
-    return dirs, tab
-
-def intra_trades(sym, f, hold, dirs, t_from, t_to, params=None):
-    """Trades whose SIGNAL candle opens in [t_from, t_to). One position per symbol at a time. Gross return in price terms;
-    costs are applied separately per cost model (see _intra_pack)."""
-    p = dict(INTRA_DEFAULTS); p.update(params or {})
-    j, ok = _intra_valid(f, hold, p)
-    if len(j) == 0 or not dirs: return []
-    hours_ok = np.isin(f["hour"][j], list(dirs))
-    cand = j[ok & hours_ok & (f["t"][j] >= t_from) & (f["t"][j] < t_to)]
-    out = []; busy = -1
-    for jj in cand:
-        jj = int(jj)
-        if jj < busy: continue
-        busy = jj + hold
-        side = dirs[int(f["hour"][jj])] * (1 if f["z"][jj] > 0 else -1)
-        fill = float(f["o"][jj + 1]); frac = min(max(p["stop_atr"] * float(f["atr"][jj]) / fill, 0.0025), 0.05)
-        stop = fill * (1 - side * frac); exit_px = float(f["c"][jj + hold]); kind = "TIME"
-        for k in range(jj + 1, jj + hold + 1):
-            if side == 1 and f["l"][k] <= stop: exit_px = min(float(f["o"][k]), stop); kind = "STOP"; break
-            if side == -1 and f["h"][k] >= stop: exit_px = max(float(f["o"][k]), stop); kind = "STOP"; break
-        thr = p["maker_through_atr"] * float(f["atr"][jj])
-        filled = bool(f["l"][jj + 1] <= fill - thr) if side == 1 else bool(f["h"][jj + 1] >= fill + thr)
-        out.append(dict(t=int(f["t"][jj + 1]), signal_t=int(f["t"][jj]) + _HMS, sym=sym, side=side, hold=hold, hour=int(f["hour"][jj]),
-                        gross=side * (exit_px / fill - 1.0), risk=frac, exit=kind, filled=filled,
-                        fund=FUNDING_8H * hold / 8.0))
-    return out
-
-def _intra_cost(model, x):
-    base = {"cfg": 2 * (FEE + SLIP), "real": 2 * (REAL_FEE + REAL_SLIP), "maker": MAKER_FEE + REAL_FEE + REAL_SLIP}[model]
-    return base + x["fund"]
-
-def _intra_pack(trs, model):
-    """Trades -> dicts for metrics(); R = (gross - cost)/risk. The maker model drops unfilled entries."""
-    return [dict(t=x["t"], R=round((x["gross"] - _intra_cost(model, x)) / x["risk"], 4), tps=0, sym=x["sym"])
-            for x in trs if model != "maker" or x["filled"]]
-
-def _intra_day_t(trs):
-    if len(trs) < 5: return 0.0
-    s = pd.DataFrame(dict(d=[x["t"] // 86_400_000 for x in trs], g=[x["gross"] for x in trs])).groupby("d")["g"].mean()
-    return float(s.mean() / (s.std(ddof=1) / np.sqrt(len(s)))) if len(s) > 2 and s.std(ddof=1) > 0 else 0.0
-
-def intra_data(symbols, years):
-    n = int(min(max(float(years), 0.5), 3.0) * 365 * 24) + 200
-    out, errors = {}, {}
-    for sym in dict.fromkeys(symbols):
-        try:
-            rows, _ = v10_futures_history(sym, "1h", n)
-            out[sym] = _rows_to_df(rows, "1h", n)
-        except Exception as ex: errors[sym] = f"{type(ex).__name__}: {str(ex)[:90]}"
-    return out, errors
-
-def intra_report(data, errors=None, years=2.0, params=None):
-    p = dict(INTRA_DEFAULTS); p.update(params or {}); errors = errors or {}
-    feats = {s: _intra_feats(d, p) for s, d in data.items() if len(d) > p["vol_span"] + 100}
-    L = [f"⏱️ Intraday Lab · زخم/انعكاس حسب ساعة UTC (شموع 1h) · {len(feats)} عملة · {BOT_VERSION}",
-         f"الإشارة: حركة الساعة المغلقة |z|>{p['zmin']:g}σ → دخول عند افتتاح الساعة التالية → خروج بعد {'/'.join(map(str, p['holds']))} ساعات أو وقف {p['stop_atr']}×ATR.",
-         f"اختيار الساعات على TRAIN فقط (|t|≥{p['tmin']:g} على متوسطات يومية عبر العملات)، وTEST لا يُلمس. تقسيم زمني {int(p['train_ratio']*100)}/{100-int(p['train_ratio']*100)}.",
-         f"💸 cfg: {2*(FEE+SLIP)*1e4:.0f}bp | واقعي: {2*(REAL_FEE+REAL_SLIP)*1e4:.0f}bp | ميكر دخول فقط: {(MAKER_FEE+REAL_FEE+REAL_SLIP)*1e4:.0f}bp (+تمويل تقديري). "
-         f"الميكر يتطلب كسر السعر {p['maker_through_atr']:g}×ATR لتنفيذ أمر الحد؛ غير المنفَّذ يُحذف."]
-    if not feats: return "\n".join(L + ["", "⚠️ بيانات غير كافية."])
-    a = min(int(f["t"][p["vol_span"]]) for f in feats.values()); b = max(int(f["t"][-1]) for f in feats.values())
-    cut = a + p["train_ratio"] * (b - a)
-    verdicts = []
-    for hold in p["holds"]:
-        dirs, tab = intra_hour_select(feats, hold, cut, p)
-        L += ["", f"━━ احتفاظ {hold} ساعة ━━"]
-        best = sorted(tab.items(), key=lambda kv: -abs(kv[1]["t"]))[:3]
-        L.append("أقوى 3 ساعات في TRAIN: " + " | ".join(f"{h:02d}h t={v['t']:+.1f}" for h, v in best))
-        # baselines: no hour selection at all
-        base = {}
-        for nm, dv in (("زخم", 1), ("انعكاس", -1)):
-            tt = [x for s, f in feats.items() for x in intra_trades(s, f, hold, {h: dv for h in range(24)}, cut, b + 1, p)]
-            base[nm] = (1e4 * float(np.mean([x["gross"] for x in tt])) if tt else 0.0, len(tt))
-        L.append(f"مرجع TEST بلا اختيار ساعات (قبل التكلفة): زخم {base['زخم'][0]:+.1f}bp · انعكاس {base['انعكاس'][0]:+.1f}bp (n≈{base['زخم'][1]})")
-        if not dirs:
-            L.append("⚪ لا ساعة تجتاز العتبة في TRAIN → لا استراتيجية لهذا الاحتفاظ."); verdicts.append("لا ساعات"); continue
-        L.append("ساعات مختارة: " + " ".join(f"{h:02d}h{'↑زخم' if d > 0 else '↓انعكاس'}" for h, d in sorted(dirs.items())))
-        tr_t = [x for s, f in feats.items() for x in intra_trades(s, f, hold, dirs, a, cut, p) if x["t"] + hold * _HMS <= cut]
-        te_t = [x for s, f in feats.items() for x in intra_trades(s, f, hold, dirs, cut, b + 1, p)]
-        if not te_t: L.append("⚪ لا صفقات TEST."); verdicts.append("لا صفقات"); continue
-        gb = 1e4 * float(np.mean([x["gross"] for x in te_t])); gtr = 1e4 * float(np.mean([x["gross"] for x in tr_t])) if tr_t else 0.0
-        te_s = sorted(te_t, key=lambda x: x["t"]); h2 = len(te_s) // 2
-        g1 = 1e4 * float(np.mean([x["gross"] for x in te_s[:h2]])) if h2 else 0.0; g2 = 1e4 * float(np.mean([x["gross"] for x in te_s[h2:]]))
-        L.append(f"قبل التكلفة: TRAIN {gtr:+.1f}bp (داخل العينة) | TEST {gb:+.1f}bp (t يومي {_intra_day_t(te_t):+.1f}, n={len(te_t)}) | نصفا TEST: {g1:+.1f} / {g2:+.1f}bp")
-        for model, nm in (("cfg", "رسوم الإعداد"), ("real", "تكلفة واقعية"), ("maker", "ميكر")):
-            m_te = metrics(_intra_pack(te_t, model));
-            extra = f" · تنفيذ {100*np.mean([x['filled'] for x in te_t]):.0f}%" if model == "maker" else ""
-            L.append(f"{nm}: n={m_te['n']} · WR {m_te['wr']}% · PF {m_te['pf']} · متوسط {m_te['avg']:+}R · مجموع {m_te['total']:+}R{extra}")
-        if sum(not x["filled"] for x in te_t):
-            miss = [x["gross"] for x in te_t if not x["filled"]]
-            L.append(f"🪤 الصفقات غير المنفَّذة (ميكر) كان متوسطها {1e4*np.mean(miss):+.1f}bp — الفرق مع المنفَّذة = انتقاء عكسي.")
-        v = bt_verdict(metrics(_intra_pack(tr_t, "real")), metrics(_intra_pack(te_t, "real"))); L.append(f"الحكم (تكلفة واقعية): {v}"); verdicts.append(v)
-    L += ["", "⚠️ اختُبرت 3 فترات احتفاظ × 24 ساعة: أي ✅ منفرد يضعف إحصائيًا — أعد الاختبار على فترة/عملات أخرى قبل أي اعتماد.",
-          "ℹ️ الصفقات بين العملات مترابطة؛ لذلك t محسوب على متوسطات يومية."]
-    if errors: L += ["", f"⚠️ فشل {len(errors)} عملة: " + " | ".join(f"{k}: {v[:50]}" for k, v in list(errors.items())[:3])]
-    return "\n".join(L)
-
-def backtest_many(symbols, years=1.0, max_workers=1):
+def backtest_many(symbols,years=2.0,max_workers=1,params=None):
     """Run backtest_symbol over a list of symbols; every failure is recorded per symbol, never swallowed."""
     per,tmin,tmax,errors={},None,None,{}
     symbols=list(dict.fromkeys(s.strip().upper() for s in (symbols or []) if isinstance(s,str) and s.strip()))
     if not symbols: return per,tmin,tmax,errors
     def _one(sym):
         try:
-            trs,a,b=backtest_symbol(sym,years)
+            trs,a,b=backtest_symbol(sym,years,params)
             return sym,(trs,int(a),int(b)),None
         except Exception as ex:
             log.warning("backtest_symbol failed for %s: %s",sym,str(ex)[:160])
@@ -5302,38 +4143,30 @@ def backtest_many(symbols, years=1.0, max_workers=1):
             tmin=a if tmin is None else min(tmin,a); tmax=b if tmax is None else max(tmax,b)
     return per,tmin,tmax,errors
 
+SYS_MAX_CONCURRENT=8     # portfolio simulation: at most 8 positions x 10% margin = 80% of capital in use
 
-def backtest_symbol_days(sym,days=60,params=None):
-    """Replay the live MTF engine over the most recent 30/60 days."""
-    d4,h1,m15,summary=_bt_frames_days(sym,days)
-    trades,a,b=v10_replay(sym,d4,h1,m15,params=params)
-    for tr in trades:
-        tr["data_source"]=summary
-        tr["test_window_days"]=int(days)
-    if not a: raise NoData(f"{sym}: تاريخ غير كافٍ للتشغيل")
-    return trades,a,b
-
-
-def backtest_many_days(symbols,days=60,max_workers=1):
-    """Run recent-window tests and preserve per-symbol loading errors."""
-    per,tmin,tmax,errors={},None,None,{}
-    symbols=list(dict.fromkeys(s.strip().upper() for s in (symbols or []) if isinstance(s,str) and s.strip()))
-    if not symbols: return per,tmin,tmax,errors
-    def _one(sym):
-        try:
-            trs,a,b=backtest_symbol_days(sym,days)
-            return sym,(trs,int(a),int(b)),None
-        except Exception as ex:
-            log.warning("recent backtest failed for %s: %s",sym,str(ex)[:160])
-            return sym,None,f"{type(ex).__name__}: {ex}"
-    workers=max(1,min(int(max_workers or 1),2,len(symbols)))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for sym,result,error in pool.map(_one,symbols):
-            if error: errors[sym]=error; continue
-            trs,a,b=result; per[sym]=trs
-            tmin=a if tmin is None else min(tmin,a); tmax=b if tmax is None else max(tmax,b)
-    return per,tmin,tmax,errors
-
+def sys_portfolio(trades,max_open=SYS_MAX_CONCURRENT,start=1.0):
+    """Capital-level simulation with YOUR sizing: every trade uses 10% of CURRENT equity as margin at its own leverage
+    (trade['lev'], already capped by stop distance). Capital P/L = margin x lev x net price return (net R x stop%),
+    floored at -100% of the margin (liquidation). Realised-equity curve; trades that find the book full are skipped."""
+    ev=sorted([x for x in trades if x.get("exit_t")],key=lambda x:x["t"])
+    eq=start; peak=start; maxdd=0.0; open_=[]; taken=skipped=liq=0; rets=[]; worst=0.0
+    def realise(upto):
+        nonlocal eq,peak,maxdd,worst,liq
+        for e in sorted([q for q in open_ if q[0]<=upto]):
+            open_.remove(e); eq+=e[1]; peak=max(peak,eq); maxdd=max(maxdd,1-eq/peak)
+            worst=min(worst,e[2])
+    for x in ev:
+        realise(x["t"])
+        if len(open_)>=max_open: skipped+=1; continue
+        lev=float(x.get("lev") or 1); ret=float(x["R"])*float(x["risk_pct"])/100.0
+        m_ret=max(-1.0,lev*ret)                      # % of margin, liquidation floor
+        if m_ret<=-1.0: liq+=1
+        pnl=SYS_MARGIN_PCT*eq*m_ret
+        open_.append((x["exit_t"],pnl,SYS_MARGIN_PCT*m_ret)); taken+=1; rets.append(SYS_MARGIN_PCT*m_ret)
+    realise(10**18)
+    return dict(taken=taken,skipped=skipped,final=round(eq,4),ret_pct=round(100*(eq/start-1),1),max_dd_pct=round(100*maxdd,1),
+                worst_trade_pct=round(100*worst,2),liquidations=liq,avg_trade_pct=round(100*float(np.mean(rets)),2) if rets else 0.0)
 
 def bt_verdict(mt,me):
     """Verdict needs a big enough TEST sample, positive expectancy AFTER costs and a TRAIN period that does not contradict it."""
@@ -5343,67 +4176,60 @@ def bt_verdict(mt,me):
     if me["pf"]<1.5: return "🟡 مقبول"
     return "✅ جيد" if me["pf"]<1.8 else "🏆 ممتاز (أعد الاختبار على فترة/عملات أخرى قبل الاعتماد)"
 
-
-def bt_report(per,tmin,tmax,label,errors=None):
-    errors=errors or {}
-    _window_match=re.search(r"(\\d+)D",str(label).upper())
-    _window_days=_window_match.group(1) if _window_match else "غير محددة"
+def bt_report(per,tmin,tmax,label,errors=None,params=None):
+    errors=errors or {}; prm=params or sys_params()
     allt=[x for tr in (per or {}).values() if isinstance(tr,list) for x in tr
           if isinstance(x,dict) and isinstance(x.get("t"),(int,float)) and isinstance(x.get("R"),(int,float))]
-    lines=[f"📊 Backtest v11 Dual · {label} ({len(per or {})} عملة صالحة) · {BOT_VERSION}",
+    cap=f"{prm['cap_h']}h" if prm["cap_h"]>0 else "بلا حد زمني"
+    lines=[f"📊 Backtest SYS · {label} ({len(per or {})} عملة صالحة) · {BOT_VERSION}",
            f"📥 عملات فشل تحميلها/اختبارها: {len(errors)}",
-           "🧠 المحرك المُختبَر = نفس محرك الإشارات الحية: 4H نظام + 1H تأكيد + 15M محفز (فرص مؤكدة فقط).",
-           "🕯️ القرار عند إغلاق شمعة 15M، الدخول عند افتتاح التالية، والإدارة بنفس trade_step الحي (TP جزئي، BE بعد TP1، Trailing بعد TP2، حد أقصى 48 ساعة).",
-           f"⚙️ المعاملات: {v10_params()}",
-           f"💸 الرسوم {FEE*100:.2f}% + انزلاق {SLIP*100:.2f}% لكل جهة + تمويل تقديري {FUNDING_8H*100:.3f}%/8س. التمويل التاريخي الفعلي غير مضمّن.",
-           f"🧪 نافذة حديثة: {_window_days} يوم؛ تقسيم زمني لكل عملة بنسبة 2/3 TRAIN و1/3 TEST. القواعد ثابتة غير مضبوطة على البيانات."]
+           "🧠 المُختبَر = نفس كود الأنظمة الحية: LONG L_vol_break + SHORT S_keltner على 4H (كل نظام مستقل).",
+           "🕯️ الإشارة على إغلاق شمعة 4H، الدخول عند افتتاح التالية، الوقف 4×ATR (لونغ) / 3×ATR (شورت)، خروج بوقف متحرك 5×/4×ATR بلا هدف ثابت.",
+           f"⚙️ حد زمني: {cap} | رافعة: {prm['lev']}x (سقف {SYS_LEV_MAX}x، وتنخفض تلقائياً إن كان الوقف واسعاً) | هامش {SYS_MARGIN_PCT*100:g}% من رأس المال لكل صفقة",
+           f"💸 رسوم {REAL_FEE*100:.2f}% + انزلاق {REAL_SLIP*100:.2f}% لكل جهة (كأبحاثك) + تمويل تقديري {FUNDING_8H*100:.3f}%/8س يُعرض منفصلاً. الوقف فعّال من شمعة الدخول نفسها (أشدّ من البحث).",
+           "🧪 تقسيم زمني لكل عملة 2/3 TRAIN و1/3 TEST. القواعد ثابتة من أبحاثك وغير مضبوطة على هذه البيانات."]
     if str(label).upper().startswith("TOP"):
         lines.append("⚠️ قائمة TOP مبنية على سيولة اليوم؛ فيها انحياز بقاء (survivorship).")
     if not allt:
-        lines += ["","⚠️ لم تنتج الفترة أي فرصة مؤكدة للاختبار — لا يمكن الحكم، ولا أرقام وهمية."]
+        lines += ["","⚠️ لم تنتج الفترة أي صفقة للاختبار — لا يمكن الحكم، ولا أرقام وهمية."]
     else:
         tr,te=split_trades_by_symbol(allt,tmin,tmax,2.0/3.0)
-        mt,me=metrics(tr),metrics(te)
-        def _bt_dates(rows):
-            ts=[int(x.get("t",0)) for x in rows if isinstance(x.get("t"),(int,float)) and int(x.get("t",0))>0]
-            if not ts: return "—"
-            a=dt.datetime.fromtimestamp(min(ts)/1000,dt.timezone.utc).strftime("%Y-%m-%d")
-            b=dt.datetime.fromtimestamp(max(ts)/1000,dt.timezone.utc).strftime("%Y-%m-%d")
-            return f"{a} → {b} UTC"
-        def _bt_sides(rows):
-            buy=sum(1 for x in rows if int(x.get("side",0))==1)
-            sell=sum(1 for x in rows if int(x.get("side",0))==-1)
-            return f"BUY {buy} | SELL {sell}"
+        mt,me=metrics(tr),metrics(te); ma=metrics(allt)
         lines += ["",f"📈 TRAIN: n={mt['n']} | WR {mt['wr']}% | PF {mt['pf']} | {mt['total']:+}R | متوسط {mt['avg']:+}R",
-                  f"📊 TEST : n={me['n']} | WR {me['wr']}% | PF {me['pf']} | {me['total']:+}R | متوسط {me['avg']:+}R",
-                  f"🗓️ فترة TRAIN: {_bt_dates(tr)} | {_bt_sides(tr)}",
-                  f"🗓️ فترة TEST: {_bt_dates(te)} | {_bt_sides(te)}",
-                  f"🎯 وصول TP1 في TEST: {me['tp1']}% | أقصى تراجع TEST: {me['dd']}R"]
-        if te:
-            gross=float(np.mean([x["gross_R"] for x in te])); cost=float(np.mean([x["cost"] for x in te]))
-            mr=metrics(_real_cost_trades(te))
-            lines += [f"🧮 تشخيص التكلفة (TEST): قبل التكلفة {gross:+.3f}R | التكلفة المخصومة {cost:.3f}R | الصافي {me['avg']:+.3f}R",
-                      f"🧮 بتكلفة واقعية (رسوم {REAL_FEE*100:.2f}% + انزلاق {REAL_SLIP*100:.2f}% لكل جهة): متوسط {mr['avg']:+}R | PF {mr['pf']}"]
-        lines += [""]
-        for g in ("A","B"):
-            sub=[x for x in te if x.get("grade")==g]
+                  f"📊 TEST : n={me['n']} | WR {me['wr']}% | PF {me['pf']} | {me['total']:+}R | متوسط {me['avg']:+}R | أقصى تراجع {me['dd']}R",
+                  f"📦 الكل : n={ma['n']} | WR {ma['wr']}% | PF {ma['pf']} | {ma['total']:+}R"]
+        if allt:
+            gross=float(np.mean([x["gross_R"] for x in allt])); nof=float(np.mean([x["R_nofund"] for x in allt]))
+            lines.append(f"🧮 قبل التكلفة {gross:+.3f}R | بعد الرسوم والانزلاق {nof:+.3f}R | بعد التمويل التقديري {ma['avg']:+.3f}R  (متوسط/صفقة)")
+            lines.append(f"⏱ متوسط مدة الصفقة {np.mean([x['hours'] for x in allt]):.0f} ساعة")
+        lines.append("")
+        for side,name in ((1,"LONG L_vol_break"),(-1,"SHORT S_keltner")):
+            for lbl,rows in (("كل الفترة",[x for x in allt if int(x['side'])==side]),("TEST",[x for x in te if int(x['side'])==side])):
+                if rows:
+                    m=metrics(rows); lines.append(f"{name} [{lbl}]: n={m['n']} · WR {m['wr']}% · PF {m['pf']} · {m['total']:+}R · متوسط {m['avg']:+}R")
+        for g,gn in (("A","درجة A"),("B","درجة B (عملات ضعيفة تاريخياً)")):
+            sub=[x for x in allt if x.get("grade")==g]
             if sub:
-                m=metrics(sub); lines.append(f"درجة {g}: n={m['n']} · WR {m['wr']}% · PF {m['pf']} · {m['total']:+}R")
-        for side,name in ((1,"BUY"),(-1,"SELL")):
-            sub=[x for x in te if int(x.get("side",0))==side]
-            if sub:
-                m=metrics(sub); lines.append(f"{name}: n={m['n']} · WR {m['wr']}% · PF {m['pf']} · {m['total']:+}R")
-        for kind,name in (("SL","ضرب SL"),("BE","BE بعد TP1"),("TRAIL","Trailing بعد TP2"),("TP","إكمال الأهداف"),("TIME","خروج زمني")):
-            sub=[x for x in te if x.get("exit")==kind]
+                m=metrics(sub); lines.append(f"{gn}: n={m['n']} · PF {m['pf']} · {m['total']:+}R")
+        for kind,name in (("SL","ضرب الوقف الأولي"),("TRAIL","خروج بالوقف المتحرك"),("TIME","خروج زمني")):
+            sub=[x for x in allt if x.get("exit")==kind]
             if sub: lines.append(f"{name}: {len(sub)} صفقة · {sum(float(x['R']) for x in sub):+.1f}R")
-        bysym=sorted(((c,metrics([x for x in te if x.get('sym')==c])) for c in {x.get("sym") for x in te}),key=lambda z:z[1]["total"])
+        bysym=sorted(((c,metrics([x for x in allt if x.get('sym')==c])) for c in {x.get("sym") for x in allt}),key=lambda z:z[1]["total"])
         if bysym:
             lines.append("أسوأ: "+" | ".join(f"{c} {m['total']:+.1f}R (n={m['n']})" for c,m in bysym[:4]))
             lines.append("أفضل: "+" | ".join(f"{c} {m['total']:+.1f}R (n={m['n']})" for c,m in bysym[::-1][:4]))
-        lines += ["",f"الحكم: {bt_verdict(mt,me)}"]
+        for lbl,rows in (("كل الفترة",allt),("TEST فقط",te)):
+            pf=sys_portfolio(rows)
+            if pf["taken"]:
+                lines.append(f"💼 محفظة بهامش {SYS_MARGIN_PCT*100:g}% ورافعة النظام [{lbl}]: {pf['taken']} صفقة (تخطّي {pf['skipped']} لامتلاء {SYS_MAX_CONCURRENT} مراكز) → "
+                             f"{pf['ret_pct']:+}% | أقصى تراجع {pf['max_dd_pct']}% | أسوأ صفقة {pf['worst_trade_pct']}% من رأس المال | تصفيات {pf['liquidations']}")
+        lines += ["",f"الحكم: {bt_verdict(mt,me)}",
+                  "ℹ️ الأرقام تاريخية بتكلفة تقديرية وبلا تمويل فعلي ولا تضمن المستقبل. نتائج أبحاثك كانت بمخاطرة 1%؛ هنا هامش 10% × رافعة فالتذبذب والتراجع أكبر بكثير."]
     if errors:
         lines += ["","⚠️ أسباب الفشل:"]+[f"• {s}: {str(e)[:110]}" for s,e in list(errors.items())[:5]]
     return "\n".join(lines),""
+
+
 
 def admin_only(fn):
     @functools.wraps(fn)
@@ -5687,7 +4513,7 @@ async def cmd_cross(update,ctx):
         for r in rows[:12]:
             side="🟢 شراء" if r["side"]==1 else "🔴 بيع"
             lines.append(f"{side} <b>#{r['sym']}</b> · درجة {r['grade']} · {fmt(r['price'])}")
-            lines.append(f"  دخول {fmt(r['lv']['entry'])} | وقف {fmt(r['lv']['sl'])} | هدف1 {fmt(r['lv']['tps'][0]['px'])}")
+            lines.append(f"  دخول {fmt(r['lv']['entry'])} | وقف {fmt(r['lv']['sl'])} | مرجع1 {fmt(r['lv']['tps'][0]['px'])}")
         await wait.edit_text("\n".join(lines)[:3900],parse_mode=ParseMode.HTML,link_preview_options=NO_PREVIEW)
     except Exception as ex:
         log.exception("AI scan command")
@@ -5713,11 +4539,11 @@ async def cmd_predict(update,ctx):
         syms=await asyncio.to_thread(top_symbols,40)
         preds=await asyncio.to_thread(predictive_scan,syms[:30])
         if not preds: await wait.edit_text("🔮 لا توجد عملات"); return
-        lines=["🔮 رادار التنبؤ (إعدادات قيد التكوّن — بانتظار محفز 15M):",""]
+        lines=["🔮 رادار التنبؤ (أنظمة LONG/SHORT على 4H — شرط واحد ناقص):",""]
         for p in preds[:7]:
             icon="🟢" if p["direction"]=="LONG" else "🔴"
             decision="🟢 شراء" if p["direction"]=="LONG" else "🔴 بيع"
-            lines.append(f"{icon} #{p['sym']} — {p['score']}/9")
+            lines.append(f"{icon} #{p['sym']} — {p['score']}/10")
             for r in p["reasons"][:3]: lines.append(f"   ✅ {r}")
             lines+=[f"   🎯 القرار المتوقع: {decision}",""]
         await wait.edit_text("\n".join(lines),link_preview_options=NO_PREVIEW)
@@ -6227,22 +5053,22 @@ async def cmd_post(update,ctx):
     await update.message.reply_text(f"✅ نُشر: {', '.join(sent)}")
 
 
-def _parse_bt_days(value=None,default=60):
-    """Accept the agreed 30/60-day windows; default safely to 60 days."""
-    if value is None: return int(default)
-    raw=str(value).strip().lower()
-    if raw.endswith("d"):
-        try: n=int(float(raw[:-1]))
-        except ValueError: return int(default)
-        return min(max(n,30),60)
-    try: n=float(raw)
-    except (TypeError,ValueError): return int(default)
-    if n in (30,60): return int(n)
-    return int(default)
+def _parse_bt_span(value=None,default_years=2.0):
+    """'2y' / '1.5y' / '365d' / '24m' / plain number (years). Result in years, 0.1..4."""
+    if not value: return default_years
+    s=str(value).strip().lower()
+    try:
+        if s.endswith("d"): y=float(s[:-1])/365.0
+        elif s.endswith("m"): y=float(s[:-1])/12.0
+        elif s.endswith("y"): y=float(s[:-1])
+        else: y=float(s)
+    except ValueError: return default_years
+    return min(max(y,0.1),4.0)
 
+_BT_BUSY=[False]
 
-async def _run_bt(update,ctx,syms,label,days):
-    """Recent 30/60-day backtest runner; live engine and trade_step remain unchanged."""
+async def _run_bt(update,ctx,syms,label,years):
+    """SYS backtest runner (long + short systems exactly as the live code runs them)."""
     syms=[x for x in (syms or []) if x]
     if not syms:
         await update.message.reply_text("❌ لا توجد عملات للاختبار"); return
@@ -6250,22 +5076,20 @@ async def _run_bt(update,ctx,syms,label,days):
         await update.message.reply_text("⏳ يوجد اختبار آخر قيد التشغيل؛ انتظر حتى ينتهي."); return
     _BT_BUSY[0]=True
     try:
-        label=f"{label} · {int(days)}D"
+        label=f"{label} · {years:g}y"
         wait=await update.message.reply_text(
-            f"⏳ Backtest v11 Dual على {len(syms)} عملة · آخر {int(days)} يوماً\\n"
-            "4H + 1H + 15M — بيانات تمهيدية للمؤشرات خارج نافذة القياس.")
-        per,a,b,errors=await asyncio.to_thread(backtest_many_days,syms,int(days),1)
+            f"⏳ Backtest SYS على {len(syms)} عملة · {years:g} سنة\nنظام LONG ونظام SHORT على 4H — نفس الكود الحي.")
+        per,a,b,errors=await asyncio.to_thread(backtest_many,syms,years,1)
         text,_=bt_report(per,a,b,label,errors)
         await wait.edit_text(text[:4000],link_preview_options=NO_PREVIEW)
         rows=[dict(x) for tr in (per or {}).values() for x in (tr or []) if isinstance(x,dict)]
         if rows:
-            csv_bytes=pd.DataFrame(rows).to_csv(index=False).encode("utf-8-sig")
-            buf=io.BytesIO(csv_bytes)
+            buf=io.BytesIO(pd.DataFrame(rows).to_csv(index=False).encode("utf-8-sig"))
             safe_label=re.sub(r"[^A-Za-z0-9_-]+","_",str(label)).strip("_") or "ALL"
-            buf.name=f"Ryma_v10_{safe_label}_{int(days)}d_trades.csv"
+            buf.name=f"Ryma_SYS_{safe_label}_trades.csv"
             try:
                 await ctx.bot.send_document(update.effective_chat.id,document=buf,filename=buf.name,
-                    caption=f"سجل صفقات Backtest {BOT_VERSION} · {len(rows)} صفقة · نافذة {int(days)} يوم · للتحليل فقط",
+                    caption=f"سجل صفقات Backtest SYS {BOT_VERSION} · {len(rows)} صفقة · للتحليل فقط",
                     protect_content=False,read_timeout=120,write_timeout=120,connect_timeout=30)
             except Exception as ex:
                 log.warning("bt csv export failed: %s",ex)
@@ -6273,216 +5097,134 @@ async def _run_bt(update,ctx,syms,label,days):
     finally:
         _BT_BUSY[0]=False
 
-
 @admin_only
 async def cmd_bt(update,ctx):
-    """/bt [SYMBOL|ALL|TOP50] [60|30|60d|30d] — default: last 60 days."""
+    """/bt [SYMBOL|ALL|TOP50] [2y|1y|365d] — backtest of the NEW long/short systems (default 2 years)."""
     arg=ctx.args[0].upper() if ctx.args else "ALL"
-    days=_parse_bt_days(ctx.args[1] if len(ctx.args)>1 else None,60)
+    years=_parse_bt_span(ctx.args[1] if len(ctx.args)>1 else None,2.0)
     if arg in ("ALL",""): syms,label=list(COINS),"ALL"
     elif arg in ("TOP","TOP50"): syms,label=await asyncio.to_thread(top_symbols,50),"TOP50"
     else: syms,label=[clean_symbol(arg)],clean_symbol(arg)
-    await _run_bt(update,ctx,syms,label,days)
+    await _run_bt(update,ctx,syms,label,years)
 
-# ======================= AI walk-forward backtest (/btdiag) =======================
-_BT_BUSY=[False]
+@admin_only
+async def cmd_btdiag(update,ctx):
+    """Quick diagnostic of the new systems on the 3 most liquid coins."""
+    years=_parse_bt_span(ctx.args[0] if ctx.args else None,2.0)
+    syms=await asyncio.to_thread(top_symbols,3)
+    await _run_bt(update,ctx,syms,"TOP3",years)
 
+@admin_only
+async def cmd_bt50(update,ctx):
+    years=_parse_bt_span(ctx.args[0] if ctx.args else None,2.0)
+    syms=await asyncio.to_thread(top_symbols,50)
+    await _run_bt(update,ctx,syms if isinstance(syms,(list,tuple)) else [],"TOP50",years)
 
-async def _run_opt(update,syms,years):
-    if _BT_BUSY[0]:
-        await update.message.reply_text("⏳ يوجد اختبار آخر قيد التشغيل؛ انتظر حتى ينتهي."); return
-    _BT_BUSY[0]=True
-    state={"stage":"load","done":0,"total":len(syms)}
-    wait=await update.message.reply_text(f"⏳ Optimiser v11 Dual · {len(syms)} عملة · {years:g} سنة · {len(V10_GRID)} تركيبة\nتحميل البيانات ثم تشغيل التركيبات (قد يستغرق 15–40 دقيقة).")
-    try:
-        def work():
-            data={}; errors={}
-            for i,sym in enumerate(syms,1):
-                try: data[sym]=_bt_frames(sym,years)
-                except Exception as ex: errors[sym]=str(ex)[:100]
-                state.update(stage="load",done=i,total=len(syms))
-            if not data: return None,errors,[]
-            rows=v10_optimize(data,progress=lambda d,t:state.update(stage="run",done=d,total=t))
-            return rows,errors,list(data)
-        task=asyncio.create_task(asyncio.to_thread(work))
-        while not task.done():
-            await asyncio.sleep(30)
-            try: await wait.edit_text(f"⏳ Optimiser v11 Dual · {'تحميل' if state['stage']=='load' else 'تشغيل التركيبات'} {state['done']}/{state['total']}")
-            except Exception: pass
-        rows,errors,loaded=task.result()
-        if not rows:
-            await wait.edit_text("⚠️ لم يُحمَّل أي بيان: "+"; ".join(f"{k}: {v}" for k,v in list(errors.items())[:3])); return
-        await wait.edit_text(opt_report(rows,loaded,years,errors)[:4000],link_preview_options=NO_PREVIEW)
-    except Exception as ex:
-        log.exception("optimiser")
-        try: await wait.edit_text(f"⚠️ {type(ex).__name__}: {str(ex)[:150]}")
-        except Exception: pass
-    finally:
-        _BT_BUSY[0]=False
-
+def sys_variants_report(data,years):
+    """Same trades logic under different holding caps / leverage so you can SEE the trade-off (no re-fitting of the rules)."""
+    L=[f"🔬 SYS variants · {len(data)} عملة · {years:g} سنة · {BOT_VERSION}",
+       "نفس القواعد الثابتة؛ المتغير فقط: الحد الزمني والرافعة. لا ضبط للمؤشرات.",""]
+    for cap in (48,72,0):
+        for lev in (5,10,20):
+            prm=_sys_clean({**sys_params(),"cap_h":cap,"lev":lev})
+            allt=[]
+            for sym,raw in data.items(): allt+=sys_replay(sym,raw,prm)[0]
+            m=metrics(allt); pf=sys_portfolio(allt) if allt else None
+            if cap!=48 and lev!=10: continue
+            L.append(f"cap={'none' if not cap else str(cap)+'h'} lev≤{lev}: n={m['n']} PF {m['pf']} avg {m['avg']:+}R"
+                     +(f" | محفظة {pf['ret_pct']:+}% DD {pf['max_dd_pct']}% تصفيات {pf['liquidations']}" if pf else ""))
+    L+=["","ملاحظة: بحثك أظهر أن حد 48h يخفض PF لكنه يحافظ على الاتساق؛ 72h سيئ للشورت. اختر بعد قراءة DD لا العائد فقط."]
+    return "\n".join(L)
 
 @admin_only
 async def cmd_btopt(update,ctx):
-    """/btopt [ALL|TOP12|BTC,ETH,...] [years<=3] — grid search of stop/ADX/cooldown/targets; ranks on TRAIN, verifies on TEST."""
+    """/btopt [TOP12|ALL|BTC,ETH,...] [years] — compare holding caps and leverage on the SAME fixed rules."""
     arg=(ctx.args[0].upper() if ctx.args else "TOP12")
-    try: years=min(max(float(ctx.args[1]),0.1),3.0) if len(ctx.args)>1 else 1.0
-    except ValueError: years=1.0
+    years=_parse_bt_span(ctx.args[1] if len(ctx.args)>1 else None,2.0)
     if arg=="ALL": syms=list(COINS)[:20]
     elif arg.startswith("TOP"):
         try: n=min(max(int(arg[3:] or 12),3),20)
         except ValueError: n=12
         syms=list(await asyncio.to_thread(top_symbols,n))
     else: syms=[clean_symbol(x) for x in arg.replace(" ","").split(",") if x][:20]
-    await _run_opt(update,syms,years)
-
+    if _BT_BUSY[0]:
+        await update.message.reply_text("⏳ يوجد اختبار آخر قيد التشغيل؛ انتظر."); return
+    _BT_BUSY[0]=True
+    wait=await update.message.reply_text(f"⏳ مقارنة المتغيرات على {len(syms)} عملة · {years:g} سنة …")
+    try:
+        def work():
+            data={}; errors={}
+            for sym in syms:
+                try: data[sym]=_sys_frames(sym,years)[0]
+                except Exception as ex: errors[sym]=str(ex)[:100]
+            return (sys_variants_report(data,years) if data else "⚠️ لم يُحمَّل أي بيان: "+"; ".join(f"{k}: {v}" for k,v in list(errors.items())[:3]))
+        await wait.edit_text((await asyncio.to_thread(work))[:4000],link_preview_options=NO_PREVIEW)
+    except Exception as ex:
+        log.exception("btopt")
+        try: await wait.edit_text(f"⚠️ {type(ex).__name__}: {str(ex)[:150]}")
+        except Exception: pass
+    finally: _BT_BUSY[0]=False
 
 @admin_only
 async def cmd_v10show(update,ctx):
-    p=v10_params()
+    p=sys_params()
     await update.message.reply_text(
-        "⚙️ معاملات v10 الحالية (حي + باك تست):\n"
-        f"• stop_tf={p['stop_tf']}  stop_k={p['stop_k']:g}  (الوقف = stop_k × ATR على هذا الإطار، بين {V10_RISK_MIN_PCT*100:.2f}% و{V10_RISK_MAX_PCT*100:.1f}%)\n"
-        f"• min_adx={p['min_adx']:g}  (أدنى ADX على 4H لقبول الفرصة)\n"
-        f"• cooldown={p['cooldown']}  (شموع 15m بعد صفقة خاسرة على نفس العملة)\n"
-        f"• rr={p['rr']}  {V10_RR_SETS[p['rr']]}\n"
-        "تغيير: /v10set stop_tf=1h stop_k=1.2 min_adx=20 cooldown=16 rr=runner\nإرجاع الافتراضي: /v10set reset")
-
+        "⚙️ إعدادات الأنظمة (حي + باك تست):\n"
+        f"• LONG  {SYS_CFG[1]['name']}: وقف {SYS_CFG[1]['stop']:g}×ATR | وقف متحرك {SYS_CFG[1]['trail']:g}×ATR | ATR-rank ≥ {SYS_CFG[1]['vol']:.2f} | {'مفعّل' if p['long'] else 'متوقف'}\n"
+        f"• SHORT {SYS_CFG[-1]['name']}: وقف {SYS_CFG[-1]['stop']:g}×ATR | وقف متحرك {SYS_CFG[-1]['trail']:g}×ATR | ATR-rank ≥ {SYS_CFG[-1]['vol']:.2f} | {'مفعّل' if p['short'] else 'متوقف'}\n"
+        f"• lev={p['lev']} (السقف {SYS_LEV_MAX}x، وتُخفَّض تلقائياً إن كان الوقف واسعاً) | الهامش {SYS_MARGIN_PCT*100:g}% لكل صفقة\n"
+        f"• cap_h={p['cap_h']} ({'بلا حد' if p['cap_h']==0 else 'ساعات'})\n"
+        "تغيير: /v10set lev=10 cap_h=48 long=1 short=1\nإرجاع الافتراضي: /v10set reset")
 
 @admin_only
 async def cmd_v10set(update,ctx):
     if not ctx.args:
-        await update.message.reply_text("مثال: /v10set stop_tf=1h stop_k=1.2 min_adx=20 cooldown=16 rr=runner\nأو: /v10set reset"); return
+        await update.message.reply_text("مثال: /v10set lev=10 cap_h=48 long=1 short=1\nأو: /v10set reset"); return
     try:
-        if ctx.args[0].lower()=="reset": new=dict(V10_DEFAULTS)
+        if ctx.args[0].lower()=="reset": new=dict(SYS_DEFAULTS)
         else:
             upd={}
             for a in ctx.args:
                 k,_,v=a.partition("=")
-                if k not in V10_DEFAULTS or not v: raise ValueError(f"معامل غير معروف أو بلا قيمة: {a}")
-                upd[k]=v
-            new=_v10_clean({**v10_params(),**upd})
-    except ValueError as ex:
+                if k not in SYS_DEFAULTS or not v: raise ValueError(f"معامل غير معروف أو بلا قيمة: {a}")
+                upd[k]=(v.lower() in ("1","true","yes","on")) if k in ("long","short") else v
+            new=_sys_clean({**sys_params(),**upd})
+    except (ValueError,TypeError) as ex:
         await update.message.reply_text(f"❌ {ex}"); return
     with store.lock:
-        store.data.setdefault("settings",{})["v10_params"]=new; store.save("settings")
+        store.data.setdefault("settings",{})["sys_params"]=new; store.save("settings")
     _analysis_cache.clear()
-    await update.message.reply_text("✅ حُفظت المعاملات ويعمل بها المحرك الحي و/bt فوراً.\n"
-        f"stop={new['stop_tf']}×{new['stop_k']:g} | adx≥{new['min_adx']:g} | cooldown={new['cooldown']} | rr={new['rr']}")
-
+    await update.message.reply_text(f"✅ حُفظت وتعمل فوراً في الإشارات الحية و/bt.\nlev={new['lev']} | cap_h={new['cap_h']} | long={new['long']} | short={new['short']}")
 
 @admin_only
-async def cmd_btx(update, ctx):
-    """/btx [sweep|fvg|momentum|bbshort|all] [ALL|TOP12|BTC,ETH,...] [years] — backtest the 4 radar strategies, one engine/report."""
-    arg = (ctx.args[0].lower() if ctx.args else "all")
-    names = list(RADARS) if arg == "all" else ([RADAR_BY_CMD[arg]] if arg in RADAR_BY_CMD else None)
-    if not names:
-        await update.message.reply_text("الاستعمال: /btx sweep|fvg|momentum|bbshort|all [TOP12|ALL|BTC,ETH] [years]"); return
-    sel = (ctx.args[1].upper() if len(ctx.args) > 1 else "TOP12")
-    try: years = min(max(float(ctx.args[2]), 0.1), 3.0) if len(ctx.args) > 2 else None
-    except ValueError: years = None
-    if sel == "ALL": syms = list(COINS)[:20]
+async def cmd_btx(update,ctx):
+    """/btx [long|short|all] [TOP12|ALL|BTC,ETH] [years] — backtest one SYS system on its own."""
+    arg=(ctx.args[0].lower() if ctx.args else "all")
+    if arg not in ("long","short","all"):
+        await update.message.reply_text("الاستعمال: /btx long|short|all [TOP12|ALL|BTC,ETH] [years]"); return
+    sel=(ctx.args[1].upper() if len(ctx.args)>1 else "TOP12")
+    years=_parse_bt_span(ctx.args[2] if len(ctx.args)>2 else None,2.0)
+    if sel=="ALL": syms=list(COINS)[:30]
     elif sel.startswith("TOP"):
-        try: n = min(max(int(sel[3:] or 12), 3), 20)
-        except ValueError: n = 12
-        syms = list(await asyncio.to_thread(top_symbols, n))
-    else: syms = [clean_symbol(x) for x in sel.replace(" ", "").split(",") if x][:20]
+        try: n=min(max(int(sel[3:] or 12),3),30)
+        except ValueError: n=12
+        syms=list(await asyncio.to_thread(top_symbols,n))
+    else: syms=[clean_symbol(x) for x in sel.replace(" ","").split(",") if x][:30]
+    prm=_sys_clean({**sys_params(),"long":arg in ("long","all"),"short":arg in ("short","all")})
     if _BT_BUSY[0]:
-        await update.message.reply_text("⏳ يوجد اختبار آخر قيد التشغيل؛ انتظر حتى ينتهي."); return
-    _BT_BUSY[0] = True
-    wait = await update.message.reply_text(f"⏳ Strategy Lab · {len(names)} استراتيجية × {len(syms)} عملة — تحميل البيانات قد يستغرق عدة دقائق.")
+        await update.message.reply_text("⏳ يوجد اختبار آخر قيد التشغيل؛ انتظر."); return
+    _BT_BUSY[0]=True
+    wait=await update.message.reply_text(f"⏳ SYS {arg.upper()} · {len(syms)} عملة · {years:g} سنة")
     try:
-        summary = []
-        for nm in names:
-            per, a, b, errors = await asyncio.to_thread(lab_many, syms, nm, years)
-            text = lab_report(nm, per, a, b, errors, years)
-            allt = [x for tr in per.values() for x in tr]
-            tr, te = split_trades_by_symbol(allt, a, b, 0.65) if allt else ([], [])
-            m = metrics(te); summary.append(f"{radar_label(nm)}: TEST n={m['n']} avg {m['avg']:+}R PF {m['pf']}")
-            if len(names) == 1: await wait.edit_text(text[:4000], link_preview_options=NO_PREVIEW)
-            else:
-                await update.message.reply_text(text[:4000], link_preview_options=NO_PREVIEW)
-                try: await wait.edit_text(f"⏳ اكتملت {len(summary)}/{len(names)}")
-                except Exception: pass
-        if len(names) > 1:
-            await wait.edit_text("📋 ملخص المقارنة (TEST):\n" + "\n".join(summary))
+        per,a,b,errors=await asyncio.to_thread(backtest_many,syms,years,1,prm)
+        text,_=bt_report(per,a,b,f"{arg.upper()} {sel}·{years:g}y",errors,prm)
+        await wait.edit_text(text[:4000],link_preview_options=NO_PREVIEW)
     except Exception as ex:
         log.exception("btx")
         try: await wait.edit_text(f"⚠️ {type(ex).__name__}: {str(ex)[:150]}")
         except Exception: pass
-    finally:
-        _BT_BUSY[0] = False
+    finally: _BT_BUSY[0]=False
 
-
-@admin_only
-async def cmd_bts(update, ctx):
-    """/bts [trend|xsmom|all] [TOP20|BTC,ETH,...] [years<=5] — swing (daily/weekly) strategies lab."""
-    arg = (ctx.args[0].lower() if ctx.args else "all")
-    if arg not in ("trend", "xsmom", "all"):
-        await update.message.reply_text("الاستعمال: /bts trend|xsmom|all [TOP20|BTC,ETH,..] [years]"); return
-    sel = (ctx.args[1].upper() if len(ctx.args) > 1 else "TOP20")
-    try: years = min(max(float(ctx.args[2]), 0.5), 5.0) if len(ctx.args) > 2 else 3.0
-    except ValueError: years = 3.0
-    if sel.startswith("TOP"):
-        try: n = min(max(int(sel[3:] or 20), 8), 40)
-        except ValueError: n = 20
-        syms = list(await asyncio.to_thread(top_symbols, n))
-    else: syms = [clean_symbol(x) for x in sel.replace(" ", "").split(",") if x][:40]
-    if _BT_BUSY[0]:
-        await update.message.reply_text("⏳ يوجد اختبار آخر قيد التشغيل؛ انتظر حتى ينتهي."); return
-    _BT_BUSY[0] = True
-    wait = await update.message.reply_text(f"⏳ Swing Lab · {len(syms)} عملة · {years:g} سنة — تحميل البيانات اليومية.")
-    try:
-        data, errors = await asyncio.to_thread(swing_data, syms, years)
-        if not data:
-            await wait.edit_text("⚠️ لم تُحمَّل أي بيانات: " + "; ".join(f"{k}: {v}" for k, v in list(errors.items())[:3])); return
-        texts = []
-        if arg in ("trend", "all"): texts.append(await asyncio.to_thread(trend_report, data, errors, years))
-        if arg in ("xsmom", "all"): texts.append(await asyncio.to_thread(xsmom_report, data, errors, years))
-        await wait.edit_text(texts[0][:4000], link_preview_options=NO_PREVIEW)
-        for tx in texts[1:]: await update.message.reply_text(tx[:4000], link_preview_options=NO_PREVIEW)
-    except Exception as ex:
-        log.exception("bts")
-        try: await wait.edit_text(f"⚠️ {type(ex).__name__}: {str(ex)[:150]}")
-        except Exception: pass
-    finally:
-        _BT_BUSY[0] = False
-
-
-@admin_only
-async def cmd_btt(update, ctx):
-    """/btt [TOP12|BTC,ETH,...] [years<=3] — intraday hour-of-day lab (1-4h holds, TRAIN-only hour selection)."""
-    sel = (ctx.args[0].upper() if ctx.args else "TOP12")
-    try: years = min(max(float(ctx.args[1]), 0.5), 3.0) if len(ctx.args) > 1 else 2.0
-    except ValueError: years = 2.0
-    if sel.startswith("TOP"):
-        try: n = min(max(int(sel[3:] or 12), 5), 30)
-        except ValueError: n = 12
-        syms = list(await asyncio.to_thread(top_symbols, n))
-    else: syms = [clean_symbol(x) for x in sel.replace(" ", "").split(",") if x][:30]
-    if _BT_BUSY[0]:
-        await update.message.reply_text("⏳ يوجد اختبار آخر قيد التشغيل؛ انتظر حتى ينتهي."); return
-    _BT_BUSY[0] = True
-    wait = await update.message.reply_text(f"⏳ Intraday Lab · {len(syms)} عملة · {years:g} سنة — تحميل شموع الساعة.")
-    try:
-        data, errors = await asyncio.to_thread(intra_data, syms, years)
-        if not data:
-            await wait.edit_text("⚠️ لم تُحمَّل أي بيانات: " + "; ".join(f"{k}: {v}" for k, v in list(errors.items())[:3])); return
-        tx = await asyncio.to_thread(intra_report, data, errors, years)
-        await wait.edit_text(tx[:4000], link_preview_options=NO_PREVIEW)
-        if len(tx) > 4000: await update.message.reply_text(tx[4000:8000], link_preview_options=NO_PREVIEW)
-    except Exception as ex:
-        log.exception("btt")
-        try: await wait.edit_text(f"⚠️ {type(ex).__name__}: {str(ex)[:150]}")
-        except Exception: pass
-    finally:
-        _BT_BUSY[0] = False
-
-@admin_only
-async def cmd_btdiag(update,ctx):
-    """Quick diagnostic on the 3 most liquid coins, last 30/60 days."""
-    days=_parse_bt_days(ctx.args[0] if ctx.args else None,60)
-    syms=await asyncio.to_thread(top_symbols,3)
-    await _run_bt(update,ctx,syms,"TOP3",days)
 
 # ======================= تصدير بيانات البحث (/exportdata) =======================
 # يقرأ بيانات عامة من Binance فقط (لا توكن ولا مفاتيح) ويرسل ملفات ZIP للأدمن.
@@ -6645,12 +5387,6 @@ async def cmd_exportdata(update,ctx):
         _EXP_BUSY[0]=False
         if tmp: shutil.rmtree(tmp,ignore_errors=True)
 
-@admin_only
-async def cmd_bt50(update,ctx):
-    days=_parse_bt_days(ctx.args[0] if ctx.args else None,60)
-    syms=await asyncio.to_thread(top_symbols,50)
-    await _run_bt(update,ctx,syms if isinstance(syms,(list,tuple)) else [],"TOP50",days)
-
 
 @admin_only
 async def cmd_scan(update,ctx):
@@ -6723,12 +5459,11 @@ async def cmd_why(update,ctx):
         res=await asyncio.to_thread(get_analysis,sym,True); f=res.get("factor_scores") or {}; lv=res["lv"]
         side="شراء 🟢" if res["side"]==1 else "بيع 🔴"
         status="✅ فرصة مؤكدة" if res.get("opportunity") else "👀 رادار فقط (ليست فرصة)"
-        lines=[f"🔎 {sym} · محرك v10 · {res.get('source')}",
-               f"الحالة: {status} | الاتجاه: {side} | درجة {res['grade']} | نقاط {res['score']}/9",
-               f"• نظام 4H: {f.get('regime_4h')} ({'متوافق' if f.get('regime_aligned') else 'غير متوافق'}) | ADX {f.get('adx_4h')}",
-               f"• تأكيد 1H: {'نعم' if f.get('confirm_1h') else 'لا'}",
-               f"• محفز 15M: {'نعم' if f.get('trigger_15m') else 'لا'} | RVOL {f.get('rvol_15m')}",
-               f"• دخول {fmt(lv['entry'])} | وقف {fmt(lv['sl'])} ({100*lv['risk']/lv['entry']:.2f}%) | هدف1 {fmt(lv['tps'][0]['px'])}"]
+        lines=[f"🔎 {sym} · {res.get('setup')} · {res.get('source')}",
+               f"الحالة: {status} | الاتجاه: {side} | درجة {res['grade']} | نقاط {res['score']}/10",
+               *[f"{'✅' if v else '❌'} {n}" for n,v in ((res.get('sys_conds') or {}).get(res['side']) or [])],
+               f"• ATR-rank {f.get('atr_rank')} | RVOL 4H {f.get('rvol_4h')}",
+               f"• دخول {fmt(lv['entry'])} | وقف {fmt(lv['sl'])} ({lv['stop_pct']}%) | وقف متحرك {lv['trail_atr']:g}×ATR | رافعة {lv['lev']}x | خسارة رأس المال عند الوقف ≈ {lv['cap_risk_pct']}%"]
         for w in res.get("warnings",[])[:4]: lines.append(f"⚠️ {w}")
         pats=res.get("patterns",[])
         if pats: lines.append(f"🕯️ النماذج: {', '.join(p['name'] + '[' + p.get('tf','').upper() + ']' for p in pats[:3])}")
@@ -6817,14 +5552,13 @@ class _FakeUpdate:
 
 @vip_only
 async def cmd_radar(update, ctx):
-    """Radar view: confirmed opportunities (trigger fired) + setups still forming (waiting for the 15M trigger)."""
+    """Radar view: confirmed SYS opportunities + setups still forming (3/4 conditions)."""
     wait = await update.message.reply_text("⚡ <b>الرادار</b>\n⏳ مسح السوق...", parse_mode=ParseMode.HTML)
     try:
         syms = await asyncio.to_thread(top_symbols, 80)
         hits = await asyncio.to_thread(radar_scan, syms)
         opps = [h for h in hits if h.get("opportunity") and _grade_ok(h.get("grade", "C"))]
-        forming = [h for h in hits if not h.get("opportunity")
-                   and (h.get("factor_scores") or {}).get("regime_aligned") and (h.get("factor_scores") or {}).get("confirm_1h")]
+        forming = [h for h in hits if _sys_forming(h)]
         if not opps and not forming:
             await wait.edit_text("⚡ لا توجد فرص مؤكدة ولا إعدادات قيد التكوّن حالياً."); return
         lines = [f"⚡ <b>الرادار</b> · {len(opps)} فرصة مؤكدة · {len(forming)} قيد التكوّن", "━━━━━━━━━━━━━━━━", ""]
@@ -6832,8 +5566,8 @@ async def cmd_radar(update, ctx):
             side_e = "🟢 LONG" if h["side"] == 1 else "🔴 SHORT"
             cl = coin_link(h["sym"], "binance_fut"); lv = h["lv"]
             lines.append(f"✅ {side_e} <a href='{cl}'>#{h['sym']}</a> · {fmt(h['price'])} · درجة {h['grade']}")
-            lines.append(f"   ➡️ {fmt(lv['entry'])} | 🛑 {fmt(lv['sl'])} | 🎯 {fmt(lv['tps'][0]['px'])}")
-            lines.append(f"   حجم ×{h['vol_ratio']} | تحرك {h['move']:+.1f}% | 24س {h['ch24']:+.1f}%")
+            lines.append(f"   ➡️ {fmt(lv['entry'])} | 🛑 {fmt(lv['sl'])} | 🔁 trail {lv['trail_atr']:g}×ATR | {lv['lev']}x")
+            lines.append(f"   حجم 4H ×{h['vol_ratio']} | تحرك {h['move']:+.1f}% | 24س {h['ch24']:+.1f}%")
             lines.append("")
             key = f"{h['sym']}:{h['bar_t']}"
             if key not in _radar_seen:
@@ -6842,9 +5576,9 @@ async def cmd_radar(update, ctx):
                     try: await asyncio.to_thread(track_signal, h, True)
                     except Exception: pass
         if forming:
-            lines.append("👀 <b>قيد التكوّن (بانتظار محفز 15M):</b>")
+            lines.append("👀 <b>قيد التكوّن (شرط ناقص في نظام 4H):</b>")
             for h in forming[:8]:
-                lines.append(f"   {'🟢' if h['side'] == 1 else '🔴'} #{h['sym']} · نقاط {h['score']}/9")
+                lines.append(f"   {'🟢' if h['side'] == 1 else '🔴'} #{h['sym']} · نقاط {h['score']}/10 · ناقص: {', '.join(_sys_missing(h)) or '—'}")
             lines.append("")
         lines += [RISK_WARNING_AR, f"👤 {BRAND}"]
         await wait.edit_text("\n".join(lines)[:4000], parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
@@ -6859,7 +5593,7 @@ ADMIN_CMD_MAP={
     "/cross":cmd_cross,"/predict":cmd_predict,"/whales":cmd_whales,
     "/explosions":cmd_explosions,"/pump":cmd_pump,"/bottom":cmd_bottoms,
     "/shortsradar":cmd_shorts_radar,"/alpha":cmd_alpha,"/scan":cmd_scan,
-    "/short":cmd_short,"/bt":cmd_bt,"/btv10":cmd_bt,"/btx":cmd_btx,"/bts":cmd_bts,"/btt":cmd_btt,"/btopt":cmd_btopt,"/v10set":cmd_v10set,"/v10show":cmd_v10show,"/bt50":cmd_bt50,"/users":cmd_users,
+    "/short":cmd_short,"/bt":cmd_bt,"/btv10":cmd_bt,"/btx":cmd_btx,"/btopt":cmd_btopt,"/v10set":cmd_v10set,"/v10show":cmd_v10show,"/bt50":cmd_bt50,"/users":cmd_users,
     "/viplist":cmd_viplist,"/stats":cmd_stats,"/history":cmd_history,
     "/dashboard":cmd_dashboard,"/testchannels":cmd_testchannels,"/delist":cmd_delist,
     "/golden":cmd_golden,"/share":cmd_share,
@@ -7107,7 +5841,7 @@ async def cb_handler(update,ctx):
             await q.message.reply_text("⏳ يوجد اختبار آخر قيد التشغيل؛ انتظر."); return
         _BT_BUSY[0]=True
         try:
-            per,a,b,errors=await asyncio.to_thread(backtest_many,[sym],1.0,1)
+            per,a,b,errors=await asyncio.to_thread(backtest_many,[sym],2.0,1)
             text,_=bt_report(per,a,b,sym,errors)
             await q.message.reply_text(text[:4000])
         except Exception as ex:
@@ -7275,33 +6009,18 @@ async def on_text(update,ctx):
                 await update.message.reply_text("⏳ لا توجد صفقة حالياً لهذه العملة، فلا حساب مخاطر." if lang!="en" else "⏳ No active setup for this coin, so no risk calc."); return
             entry=res['lv']['entry']; sl=res['lv']['sl']
             risk_amount=cap*(risk_pct/100); price_diff=abs(entry-sl)
-            if price_diff<=0:
-                await update.message.reply_text("⚠️ مسافة الوقف غير صالحة."); return
             position_size=risk_amount/price_diff; position_value=position_size*entry
             leverage=position_value/cap if cap>0 else 0
-            # Cap leverage at USER_MAX_LEVERAGE (10–20× preference)
-            if leverage > USER_MAX_LEVERAGE:
-                position_value = cap * USER_MAX_LEVERAGE
-                position_size = position_value / entry
-                risk_amount = position_size * price_diff
-                leverage = USER_MAX_LEVERAGE
-                note_ar = f"\n⚠️ تم تخفيض الحجم ليتوافق مع سقف الرافعة {USER_MAX_LEVERAGE}×"
-                note_en = f"\n⚠️ Size reduced to respect {USER_MAX_LEVERAGE}× leverage cap"
-            else:
-                note_ar = note_en = ""
-            alloc = position_value / cap * 100 if cap > 0 else 0
             if lang=="en":
                 msg=(f"🧮 <b>Risk Management Result for {sym}:</b>\n\n💰 Capital: ${cap}\n"
                     f"🛑 Risk ({risk_pct}%): ${risk_amount:.2f}\n➡️ Position Size: {position_size:.4f}\n"
-                    f"💵 Position Value: ${position_value:.2f} ({alloc:.0f}% of capital)\n\n"
-                    f"⚙️ <b>Suggested Leverage:</b> {leverage:.1f}x (cap 10–20×)\n"
-                    f"<i>(Always use Isolated margin)</i>{note_en}")
+                    f"💵 Position Value: ${position_value:.2f}\n\n⚙️ <b>Suggested Leverage:</b> {leverage:.1f}x\n"
+                    f"<i>(Always use Isolated margin)</i>")
             else:
                 msg=(f"🧮 <b>نتيجة إدارة المخاطر لـ {sym}:</b>\n\n💰 رأس المال: ${cap}\n"
                     f"🛑 المخاطرة ({risk_pct}%): ${risk_amount:.2f}\n➡️ حجم العقد: {position_size:.4f}\n"
-                    f"💵 قيمة الصفقة: ${position_value:.2f} ({alloc:.0f}% من رأس المال)\n\n"
-                    f"⚙️ <b>الرافعة المقترحة:</b> {leverage:.1f}x (حد أقصى 10–20×)\n"
-                    f"<i>(استخدم دائماً العزل Isolated)</i>{note_ar}")
+                    f"💵 قيمة الصفقة: ${position_value:.2f}\n\n⚙️ <b>الرافعة المقترحة:</b> {leverage:.1f}x\n"
+                    f"<i>(استخدم دائماً العزل Isolated)</i>")
             await update.message.reply_text(msg,parse_mode=ParseMode.HTML)
         except Exception:
             await update.message.reply_text("⚠️ Invalid format (1000 2)" if lang=="en" else "⚠️ صيغة خاطئة (مثال: 1000 2)")
@@ -7456,8 +6175,7 @@ _radar_seen = {}
 
 
 def spot_opportunities(limit=12):
-    """Spot watch-list built from the SAME v11 Dual engine: LONG side, 4H regime bullish, 1H confirmed.
-    (The previous version called the engine without 4H/15M context, raised NoData for every coin and always returned nothing.)"""
+    """Spot watch-list built from the SAME SYS long system: LONG side with the 4H close above EMA200 (trend filter of L_vol_break)."""
     out=[]
     try: rows=binance_futures_all_tickers() or []
     except Exception: rows=[]
@@ -7473,7 +6191,8 @@ def spot_opportunities(limit=12):
         try:
             r=get_analysis(sym)
             f=(r or {}).get("factor_scores") or {}
-            if not r or r["side"]!=1 or f.get("regime_4h")!="bullish" or not f.get("confirm_1h"): continue
+            lc=((r or {}).get("sys_conds") or {}).get(1) or []
+            if not r or r["side"]!=1 or not lc or not lc[0][1] or int(f.get("conds_met",0))<2: continue
             daily=add_indicators(get_candles(sym,"1d",100,ttl=600,min_bars=40),100)
             close=daily["close"]; price=float(r["price"]); lv=r["lv"]
             low60=float(daily["low"].tail(60).min())
@@ -7481,7 +6200,7 @@ def spot_opportunities(limit=12):
               ch7=round((price/float(close.iloc[-7])-1)*100,1),ch30=round((price/float(close.iloc[-30])-1)*100,1) if len(close)>=30 else 0.0,
               rsi=round(float(daily["rsi"].iloc[-1]),1) if pd.notna(daily["rsi"].iloc[-1]) else 50.0,
               score=r["score"],side=1,horizon="1–2 شهر",grade=r["grade"],
-              note="قراءة v10 (نظام 4H صاعد + تأكيد 1H) — للمراقبة فقط، لا تنفيذ تلقائي",
+              note="قراءة نظام LONG (4H فوق EMA200) — للمراقبة فقط، لا تنفيذ تلقائي",
               reasons=list(r.get("reasons",[])),low60=low60,dist_low=round((price/low60-1)*100,1) if low60>0 else 0,
               plan=dict(buy1=price,buy2=max(price-1.2*lv["atr"],low60),buy3=max(price-2.2*lv["atr"],low60*0.98),
                 invalid=lv["sl"],tp1=lv["tps"][2]["px"],tp2=lv["tps"][3]["px"],atr=lv["atr"])))
@@ -7543,7 +6262,7 @@ def radar_scan(symbols):
 
 
 async def shadow_loop(app):
-    """Internal paper tracking of CONFIRMED v10 opportunities. Never published; reported by /shadow only."""
+    """Internal paper tracking of CONFIRMED SYS opportunities. Never published; reported by /shadow only."""
     await asyncio.sleep(120)
     while True:
         try:
@@ -7562,7 +6281,7 @@ async def shadow_loop(app):
                 await asyncio.to_thread(track_signal, hit, True)
                 new.append(hit)
             if new and ADMIN_ID:
-                lines = [f"🧪 <b>الظل</b> · {len(new)} فرصة v10 مؤكدة (تتبع داخلي)", "━━━━━━━━━━━━━━━━"]
+                lines = [f"🧪 <b>الظل</b> · {len(new)} فرصة SYS مؤكدة (تتبع داخلي)", "━━━━━━━━━━━━━━━━"]
                 for h in new:
                     lines.append(f"{'🟢 LONG' if h['side'] == 1 else '🔴 SHORT'} <b>#{h['sym']}</b> | {fmt(h['price'])} | {h['grade']}")
                 try: await app.bot.send_message(ADMIN_ID, "\n".join(lines), parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
@@ -7737,7 +6456,7 @@ async def post_init(app):
         asyncio.create_task(morning_brief_loop(app)),
         asyncio.create_task(shadow_loop(app))]
     log.info("version %s",BOT_VERSION)
-    log.info("Ryma v11 Dual Systems | max_open=%d | golden=%ds | engine=%s/%s | multi=%s | points=%d→VIP%d | long_stop=4ATR short_stop=3ATR",
+    log.info("Ryma SYS Long/Short | max_open=%d | golden=%ds | engine=%s/%s | multi=%s | points=%d→VIP%d | ATR stop + trailing",
              MAX_OPEN,CYCLE_GOLDEN,RYMA_AI_PROVIDER,RYMA_AI_MODEL,is_multi_exchange(),
              VIP_THRESHOLD,VIP_REWARD_DAYS)
 
@@ -7759,7 +6478,7 @@ def main():
         ("menu",cmd_menu),("daily",cmd_daily),("cross",cmd_cross),("predict",cmd_predict),
         ("forcepost",cmd_forcepost),("clearsignals",cmd_clearsignals),
         ("smartcleanup",cmd_smartcleanup),("debug",cmd_debug),("health",cmd_health),("regime",cmd_regime),("smartmoney",cmd_smartmoney),("active",cmd_active),
-        ("post",cmd_post),("bt",cmd_bt),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("bts",cmd_bts),("btt",cmd_btt),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
+        ("post",cmd_post),("bt",cmd_bt),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
         ("scan",cmd_scan),("short",cmd_short),("delist",cmd_delist),("price",cmd_price),
         ("users",cmd_users),("testchannels",cmd_testchannels),("stats",cmd_stats),
         ("history",cmd_history),("dashboard",cmd_dashboard),
