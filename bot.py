@@ -235,8 +235,8 @@ SYS_CFG={1:dict(name="L_vol_break",stop=4.0,trail=5.0,vol=0.30,weak={"LTC","DOT"
 SYS_MARGIN_PCT=0.10          # every trade uses 10% of capital as margin
 SYS_LEV_MAX=20               # absolute leverage ceiling
 SYS_LIQ_FRAC=0.6             # stop must sit within 60% of the liquidation distance (1/lev)
-SYS_REF_R=(1.0,2.0,3.0,5.0)  # informational reference levels only (the systems have NO take-profit)
-SYS_DEFAULTS=dict(lev=10,cap_h=4,long=True,short=True,mode="scalp",stop_k=1.2,tp_k=1.0)
+SYS_REF_ATR=(1.0,2.0,3.0,4.0)  # informational reference levels in 4H ATR units (swing exits by trailing stop, no fixed target)
+SYS_DEFAULTS=dict(lev=5,cap_h=0,long=True,short=False,mode="swing",stop_k=1.2,tp_k=1.0)   # validated on your data: LONG swing only; SHORT = watch (grade C) until proven
 SCALP_TP_ATR=(0.6,1.0,1.5,2.0)      # targets in units of ATR(14) on 1H (x tp_k)
 SCALP_FRACS=(0.40,0.30,0.20,0.10)   # share of the position closed at each target
 SCALP_STOP_PCT=(0.25,3.0)           # stop distance clamp, % of price
@@ -1807,7 +1807,7 @@ def sys_levels(price,side,atr,params=None,atr_1h=None):
         trail=None; stop_atr=risk/a1; exec_tf="1h"
     else:
         risk=cfg["stop"]*atr; trail=cfg["trail"]; stop_atr=cfg["stop"]; exec_tf=SYS_TF
-        tps=[{"px":price+side*risk*r,"pct":round(100*risk*r/price,3),"frac":0.0,"hit":False,"src":"REF"} for r in SYS_REF_R]
+        tps=[{"px":price+side*atr*r,"pct":round(100*atr*r/price,3),"frac":0.0,"hit":False,"src":"REF"} for r in SYS_REF_ATR]
     stop_pct=risk/price; lev=sys_leverage(stop_pct,prm)
     return {"entry":price,"sl":price-side*risk,"risk":risk,"atr":atr,"atr_1h":atr_1h,"stop_pct":round(100*stop_pct,3),
             "system":cfg["name"],"mode":prm.get("mode","scalp"),"exec_tf":exec_tf,"trail_atr":trail,"stop_atr":round(stop_atr,2),
