@@ -239,7 +239,8 @@ SYS_REF_ATR=(1.0,2.0,3.0,4.0)  # informational reference levels in 4H ATR units 
 SYS_DEFAULTS=dict(lev=3,cap_h=0,long=True,short=False,mode="trend",stop_k=1.2,tp_k=1.0)   # default = daily LONG trend (the only plan that held on your data); swing/scalp stay selectable
 TREND_NS=(20,40,80)          # adaptive Donchian look-backs (days); n* = the largest one the close breaks
 TREND_GATE_N=200             # BTC daily SMA gate: longs only while BTC close > SMA200
-TREND_MIN_BARS=60            # coin needs >= 60 closed daily bars
+TREND_MIN_BARS=25            # new listings allowed from 25 closed daily bars (20d channel needs 21); under 80 days gets an explicit "new coin" warning
+SYS_MIN_BARS_TREND=150       # 4H context frame for the trend plan (chart / patterns only)
 TREND_WARM=210               # replay warm-up (gate needs 200 daily bars)
 TREND_REF_PCT=(0.02,0.04,0.08,0.12)   # reference levels (+2/+4/+8/+12%): shown as targets and ticked when touched; the trend trade itself exits only by the trailing stop
 TREND_NAME="T_trend1d"
@@ -1949,6 +1950,7 @@ def trend_decision(sym,d1,price=None,params=None,gate_state=None):
         if not gate: warnings.append("فلتر السوق مغلق: BTC تحت متوسط 200 يوم؛ النظام لا يشتري في هذه الحالة (قراءة مراقبة فقط — درجة C)")
         else: warnings.append("لا اختراق بعد (درجة C): الإغلاق اليومي لم يتجاوز أعلى 20 يوماً"+(f"؛ المسافة {dist:+.2f}%" if dist is not None else ""))
     if sig and abs(price-c)>0.03*c: warnings.append("السعر الحالي ابتعد أكثر من 3% عن إغلاق الإشارة؛ راجع الدخول")
+    if len(d)<80: warnings.append(f"🆕 عملة حديثة: {len(d)} يوماً فقط من التاريخ؛ لا يوجد سجل كافٍ ولم تُختبر العملات الجديدة في أبحاثك — مخاطرة أعلى، خفّض الحجم")
     if sig and lv["lev"]<min(prm["lev"],SYS_LEV_MAX): warnings.append(f"الرافعة خُفّضت إلى {lv['lev']}x لأن الوقف واسع ({lv['stop_pct']}%)")
     warnings.append(f"مخاطرة رأس المال عند الوقف ≈ {lv['cap_risk_pct']}% (هامش {lv['margin_pct']:g}% × {lv['lev']}x × وقف {lv['stop_pct']}%)")
     if prm.get("mode")=="ladder": warnings.append("الدخول من إشارة اتجاه يومي؛ التنفيذ بوقف 3% وأهداف 2/4/8/12% (بعد الهدف 1 يُنقل الوقف للدخول). الصفقة التي تنتهي بالوقف بعد تحقق الهدف 1 قد تكون تعادلاً أو ربحاً صغيراً — النتيجة النهائية تُعلن دائماً")
@@ -2024,7 +2026,8 @@ def v10_levels(price,side,atr,atr_1h=None,params=None):
 def analyze(sym):
     """Live analysis = the SYS system evaluated on the last CLOSED 4H futures candle (exactly what /bt replays)."""
     tf=SYS_TF
-    df_raw=get_candles(sym,tf,SYS_FETCH_BARS,ttl=180,min_bars=SYS_MIN_BARS)
+    _minb=SYS_MIN_BARS_TREND if sys_params().get("mode") in ("trend","ladder") else SYS_MIN_BARS
+    df_raw=get_candles(sym,tf,SYS_FETCH_BARS,ttl=180,min_bars=_minb)
     source=df_raw.attrs.get("source","unknown")
     def _futures_venue(src):
         if src in ("binance_fut","binance_usdm"): return "binance"
@@ -2035,7 +2038,7 @@ def analyze(sym):
     degraded=_futures_venue(source)!="binance"
     now_ms=int(time.time()*1000)
     df_raw=df_raw[df_raw["t"]+TF_MS[tf]<=now_ms].reset_index(drop=True)
-    if len(df_raw)<SYS_MIN_BARS: raise NoData(f"{sym}: شموع 4H غير كافية ({len(df_raw)}/{SYS_MIN_BARS})")
+    if len(df_raw)<_minb: raise NoData(f"{sym}: شموع 4H غير كافية ({len(df_raw)}/{_minb})")
     bar_t=int(df_raw["t"].iloc[-1])
     price=0.0
     try:
@@ -3769,8 +3772,8 @@ def _grade_ok(g): return g in ("A+","A","B") or (g=="C" and ALLOW_C_POSTS)
 
 async def run_autopost(bot):
     log.info("run_autopost: بدء المسح")
-    syms=await asyncio.to_thread(top_symbols,260)
-    results=await asyncio.to_thread(scan_sync,syms[:200])
+    syms=await asyncio.to_thread(top_symbols,600)
+    results=await asyncio.to_thread(scan_sync,syms[:500])
     # own scanner: only CONFIRMED SYS opportunities (all 4 conditions on the closed 4H bar); tiering decided by route_tier()
     cands=[r for r in results if (r.get("opportunity") or (ALLOW_C_POSTS and _sys_forming(r))) and _grade_ok(r["grade"])
            and r["sym"] not in WEAK_COINS and r["sym"] not in EXCLUDE_TICKERS]
