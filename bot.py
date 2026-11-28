@@ -87,7 +87,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto SYS Long/Short Engine (L_vol_break + S_keltner, 4H) · 2026-11-27"
+BOT_VERSION = "Ryma Crypto SYS · Daily Trend Long (T_trend1d) + 4H L/S engines · 2026-11-28"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -236,7 +236,17 @@ SYS_MARGIN_PCT=0.10          # every trade uses 10% of capital as margin
 SYS_LEV_MAX=20               # absolute leverage ceiling
 SYS_LIQ_FRAC=0.6             # stop must sit within 60% of the liquidation distance (1/lev)
 SYS_REF_ATR=(1.0,2.0,3.0,4.0)  # informational reference levels in 4H ATR units (swing exits by trailing stop, no fixed target)
-SYS_DEFAULTS=dict(lev=5,cap_h=0,long=True,short=False,mode="swing",stop_k=1.2,tp_k=1.0)   # validated on your data: LONG swing only; SHORT = watch (grade C) until proven
+SYS_DEFAULTS=dict(lev=3,cap_h=0,long=True,short=False,mode="trend",stop_k=1.2,tp_k=1.0)   # default = daily LONG trend (the only plan that held on your data); swing/scalp stay selectable
+TREND_NS=(20,40,80)          # adaptive Donchian look-backs (days); n* = the largest one the close breaks
+TREND_GATE_N=200             # BTC daily SMA gate: longs only while BTC close > SMA200
+TREND_MIN_BARS=60            # coin needs >= 60 closed daily bars
+TREND_WARM=210               # replay warm-up (gate needs 200 daily bars)
+TREND_REF_PCT=(0.02,0.04,0.08,0.12)   # reference levels (+2/+4/+8/+12%): shown as targets and ticked when touched; the trend trade itself exits only by the trailing stop
+TREND_NAME="T_trend1d"
+LADDER_STOP=0.03                    # ladder plan: hard stop 3% under entry (2% was too tight on your data: PF 1.2, avg +0.2%)
+LADDER_TPS=(0.02,0.04,0.08,0.12)    # real targets 2/4/8/12% ; 40/30/20/10% of the position ; stop -> entry after TP1
+LADDER_FRACS=(0.40,0.30,0.20,0.10)
+LADDER_NAME="T_ladder"
 SCALP_TP_ATR=(0.6,1.0,1.5,2.0)      # targets in units of ATR(14) on 1H (x tp_k)
 SCALP_FRACS=(0.40,0.30,0.20,0.10)   # share of the position closed at each target
 SCALP_STOP_PCT=(0.25,3.0)           # stop distance clamp, % of price
@@ -1222,9 +1232,15 @@ def _ai_radar_result(sym, kind="opportunity"):
         return None
 
 
-def _sys_forming(res,min_met=3):
+def _sys_near(res,min_met=3):
+    """'Almost a signal': 4H systems -> >=3/4 conditions; daily trend -> BTC gate open and price within 5% under the 20-day high."""
     f=res.get("factor_scores") or {}
-    return (not res.get("opportunity")) and int(f.get("conds_met",0))>=min_met
+    if f.get("trend"):
+        d=f.get("dist_h20"); return bool(f.get("gate")) and d is not None and 0<d<=5.0
+    return int(f.get("conds_met",0))>=min_met
+
+def _sys_forming(res,min_met=3):
+    return (not res.get("opportunity")) and _sys_near(res,min_met)
 
 def _sys_missing(res):
     conds=(res.get("sys_conds") or {}).get(res["side"]) or []
@@ -1237,7 +1253,7 @@ def explosion_radar(sym):
     try:
         res=get_analysis(sym); f=res.get("factor_scores") or {}
         rv=f.get("rvol_4h") or 0.0
-        if rv<2.0 or int(f.get("conds_met",0))<3: return None
+        if rv<2.0 or not _sys_near(res): return None
         d=res["df"]; change=float(d["close"].iloc[-1]/d["close"].iloc[-2]-1)*100
         r.update(vol_ratio=round(float(rv),2),price_change=round(change,2),missing=_sys_missing(res))
         return r
@@ -1249,7 +1265,7 @@ def pump_radar(sym):
     if not r or r["side"]!=1: return None
     try:
         res=get_analysis(sym); f=res.get("factor_scores") or {}
-        if int(f.get("conds_met",0))<3 or (f.get("rvol_4h") or 0)<1.5: return None
+        if not _sys_near(res) or (f.get("rvol_4h") or 0)<1.5: return None
         d=res["df"]; c4=(float(d["close"].iloc[-1])/float(d["close"].iloc[-2])-1)*100
         c24=(float(d["close"].iloc[-1])/float(d["close"].iloc[-7])-1)*100 if len(d)>7 else 0.0
         if c4<2.0: return None
@@ -1766,8 +1782,8 @@ def _sys_clean(p):
     out=dict(SYS_DEFAULTS); out.update(p or {})
     out["lev"]=int(out["lev"]); out["cap_h"]=int(out["cap_h"])
     if not 1<=out["lev"]<=SYS_LEV_MAX: raise ValueError(f"lev must be within 1..{SYS_LEV_MAX}")
-    if out["cap_h"] not in (0,2,4,8,12,24,48,72): raise ValueError("cap_h must be 0 (no cap), 2,4,8,12,24,48 or 72")
-    if out["mode"] not in ("scalp","swing"): raise ValueError("mode must be scalp or swing")
+    if out["cap_h"] not in (0,2,4,8,12,24,48,72,240): raise ValueError("cap_h must be 0 (no cap), 2,4,8,12,24,48,72 or 240")
+    if out["mode"] not in ("scalp","swing","trend","ladder"): raise ValueError("mode must be ladder, trend, swing or scalp")
     out["stop_k"]=float(out["stop_k"]); out["tp_k"]=float(out["tp_k"])
     if not 0.5<=out["stop_k"]<=3.0: raise ValueError("stop_k must be within 0.5..3 (ATR 1H)")
     if not 0.3<=out["tp_k"]<=2.5: raise ValueError("tp_k must be within 0.3..2.5")
@@ -1792,14 +1808,26 @@ def sys_leverage(stop_pct,prm=None):
     cap=int(SYS_LIQ_FRAC/max(float(stop_pct),1e-6))
     return int(max(1,min(int(prm["lev"]),SYS_LEV_MAX,cap)))
 
-def sys_levels(price,side,atr,params=None,atr_1h=None):
+def sys_levels(price,side,atr,params=None,atr_1h=None,stop_px=None,nn=None):
     """The ONLY place the stop / targets / leverage are built (decision, tracking, radars and /bt share it).
     scalp (default): stop = stop_k x ATR(1H), 4 real targets = tp_k x (0.6,1.0,1.5,2.0) x ATR(1H), BE after TP1, time cap = cap_h.
     swing: the researched 4H ATR stop with trailing stop and no targets."""
     prm=params or sys_params(); cfg=SYS_CFG[int(side)]
     price=float(price); side=int(side)
     atr=float(atr) if atr is not None and np.isfinite(atr) and float(atr)>0 else price*0.015
-    if prm.get("mode","scalp")=="scalp":
+    trend=prm.get("mode")=="trend"; ladder=prm.get("mode")=="ladder"
+    if ladder:
+        side=1; risk=price*LADDER_STOP
+        tps=[{"px":price*(1+m),"pct":round(100*m,3),"frac":f,"hit":False,"src":"LADDER"} for m,f in zip(LADDER_TPS,LADDER_FRACS)]
+        trail=None; stop_atr=risk/atr; exec_tf="1h"
+    elif trend:
+        side=1; price=float(price)
+        sp=float(stop_px) if stop_px is not None and np.isfinite(stop_px) else price-3.0*atr
+        sp=min(sp,price*0.98)                                   # the channel midpoint is always below the breakout close; guard the rare exception
+        risk=price-sp
+        tps=[{"px":price*(1+m),"pct":round(100*m,3),"frac":0.0,"hit":False,"src":"REF"} for m in TREND_REF_PCT]
+        trail=None; stop_atr=risk/atr; exec_tf="1d"
+    elif prm.get("mode","scalp")=="scalp":
         a1=float(atr_1h) if atr_1h is not None and np.isfinite(atr_1h) and float(atr_1h)>0 else atr/2.0
         risk=min(max(prm["stop_k"]*a1,price*SCALP_STOP_PCT[0]/100),price*SCALP_STOP_PCT[1]/100)
         tps=[{"px":price+side*m*prm["tp_k"]*a1,"pct":round(100*m*prm["tp_k"]*a1/price,3),"frac":f,"hit":False,"src":"SCALP"}
@@ -1810,7 +1838,7 @@ def sys_levels(price,side,atr,params=None,atr_1h=None):
         tps=[{"px":price+side*atr*r,"pct":round(100*atr*r/price,3),"frac":0.0,"hit":False,"src":"REF"} for r in SYS_REF_ATR]
     stop_pct=risk/price; lev=sys_leverage(stop_pct,prm)
     return {"entry":price,"sl":price-side*risk,"risk":risk,"atr":atr,"atr_1h":atr_1h,"stop_pct":round(100*stop_pct,3),
-            "system":cfg["name"],"mode":prm.get("mode","scalp"),"exec_tf":exec_tf,"trail_atr":trail,"stop_atr":round(stop_atr,2),
+            "system":(TREND_NAME if trend else LADDER_NAME if ladder else cfg["name"]),"nn":nn,"mode":("scalp" if ladder else prm.get("mode","scalp")),"exec_tf":exec_tf,"trail_atr":trail,"stop_atr":round(stop_atr,2),
             "lev":lev,"margin_pct":round(100*SYS_MARGIN_PCT,2),"notional_pct":round(100*SYS_MARGIN_PCT*lev,1),
             "cap_risk_pct":round(100*SYS_MARGIN_PCT*lev*stop_pct,2),"tps":tps}
 
@@ -1822,6 +1850,13 @@ def sys_info_lines(lv,lang="ar"):
     """Exit / leverage / capital-risk lines shown on every alert."""
     if not lv or "lev" not in lv: return []
     scalp=lv.get("mode")=="scalp"
+    if lv.get("mode")=="trend":
+        nn=lv.get("nn") or 20
+        ex=(f"🔁 Exit: a DAILY close below the trailing stop (mid-point of the {nn}-day channel, only moves up) — no fixed target; historical median hold ≈ 14 days" if lang=="en" else
+            f"🔁 الخروج: إغلاق يومي تحت الوقف المتحرك (منتصف قناة {nn} يوماً — يرتفع ولا ينزل) — بلا هدف ثابت؛ الوسيط التاريخي للصفقة ≈ 14 يوماً")
+        ln=(f"⚙️ Margin {lv['margin_pct']:g}% of capital · leverage {lv['lev']}x · initial stop {lv['stop_pct']}% = capital at risk ≈ {lv['cap_risk_pct']}% (the exit is on the daily close, a gap can cost more)" if lang=="en" else
+            f"⚙️ الهامش {lv['margin_pct']:g}% من رأس المال · الرافعة {lv['lev']}x · الوقف الأولي {lv['stop_pct']}% = خسارة رأس المال ≈ {lv['cap_risk_pct']}% (الخروج عند الإغلاق اليومي؛ الفجوات قد تزيد الخسارة)")
+        return [ex,ln]
     if lang=="en":
         ex=(f"🔄 After TP1 the stop moves to entry · max hold {sys_hold_txt('en')}" if scalp else
             f"🔁 Exit: trailing stop {lv['trail_atr']:g}×ATR after a hard stop {lv['stop_atr']:g}×ATR — no fixed target")
@@ -1835,6 +1870,75 @@ def sys_ref_lines(lv,n=2,lang="ar"):
     lab=("Target" if scalp else "Ref level") if lang=="en" else ("الهدف" if scalp else "مستوى مرجعي")
     ic="🎯" if scalp else "📍"
     return [f"{ic} {lab} {i}: <code>{fmt(tp['px'])}</code> ({tp['pct']}%)" for i,tp in enumerate((lv.get("tps") or [])[:n],1)]
+
+_TREND_GATE_CACHE={}
+def trend_atr(d,n=14):
+    h=d["high"].astype(float); l=d["low"].astype(float); c=d["close"].astype(float)
+    tr=pd.concat([h-l,(h-c.shift(1)).abs(),(l-c.shift(1)).abs()],axis=1).max(axis=1)
+    return tr.rolling(n).mean().to_numpy()
+
+def trend_arrays(d):
+    """Adaptive Donchian channels on DAILY bars: H[n] = highest high of the previous n days, M[n] = mid-point of the n-day channel."""
+    h=d["high"].astype(float); l=d["low"].astype(float)
+    H={n:h.rolling(n).max().shift(1).to_numpy() for n in TREND_NS}
+    M={n:((h.rolling(n).max()+l.rolling(n).min())/2).to_numpy() for n in TREND_NS}
+    return H,M
+
+def trend_pick(c,H,i):
+    br=[n for n in TREND_NS if np.isfinite(H[n][i]) and c>H[n][i]]
+    return max(br) if br else TREND_NS[0]
+
+def trend_btc_state():
+    """Gate: BTC last CLOSED daily close vs its SMA200 (cached 5 min)."""
+    hit=_TREND_GATE_CACHE.get("s")
+    if hit and time.time()-hit[0]<300: return hit[1]
+    now_ms=int(time.time()*1000)
+    raw=get_candles("BTC","1d",320,ttl=300,min_bars=TREND_GATE_N+10)
+    raw=raw[raw["t"]+TF_MS["1d"]<=now_ms].reset_index(drop=True)
+    if len(raw)<TREND_GATE_N+5: raise NoData("BTC: شموع يومية غير كافية لفلتر SMA200")
+    c=raw["close"].astype(float); sma=float(c.rolling(TREND_GATE_N).mean().iloc[-1])
+    st=dict(gate=bool(c.iloc[-1]>sma),close=float(c.iloc[-1]),sma=sma)
+    _TREND_GATE_CACHE["s"]=(time.time(),st); return st
+
+def trend_decision(sym,d1,price=None,params=None,gate_state=None):
+    """DAILY long-only trend decision AS-OF the last closed daily bar: BTC>SMA200 gate AND close > highest high of the last 20 days.
+    Stop = ratcheting mid-point of the broadest channel (20/40/80d) the close breaks; exit on a daily close below it."""
+    prm=params or sys_params()
+    if d1 is None or len(d1)<TREND_MIN_BARS: raise NoData(f"{sym}: شموع يومية غير كافية ({0 if d1 is None else len(d1)}/{TREND_MIN_BARS})")
+    d=d1.reset_index(drop=True); H,M=trend_arrays(d); i=len(d)-1
+    c=float(d["close"].iloc[-1]); gs=gate_state or trend_btc_state(); gate=bool(gs["gate"])
+    h20=float(H[20][i]) if np.isfinite(H[20][i]) else float("nan")
+    brk=bool(np.isfinite(h20) and c>h20); sig=gate and brk
+    nn=trend_pick(c,H,i) if brk else 20
+    price=float(price) if price and np.isfinite(price) and price>0 else c
+    a=trend_atr(d); atr=float(a[i]) if np.isfinite(a[i]) and a[i]>0 else price*0.04
+    mid=float(M[nn][i]) if np.isfinite(M[nn][i]) else None
+    lv=sys_levels(price,1,atr,prm,stop_px=mid,nn=nn)
+    conds=[("BTC فوق SMA200 اليومي (فلتر السوق)",gate),("إغلاق يومي فوق أعلى سعر في آخر 20 يوماً (اختراق Donchian)",brk)]
+    nmet=sum(1 for _,v in conds if v)
+    try:
+        vv=d["volume"].astype(float); rv1d=float(vv.iloc[-1]/max(vv.iloc[-21:-1].mean(),1e-12))
+    except Exception: rv1d=None
+    dist=round(100*(h20/c-1),2) if np.isfinite(h20) and c>0 else None
+    reasons=[f"النظام: {LADDER_NAME if prm.get('mode')=='ladder' else TREND_NAME} (LONG اتجاه يومي)"]+[f"{'✅' if v else '❌'} {n}" for n,v in conds]
+    if brk: reasons.append(f"قناة الاختراق المعتمدة: {nn} يوماً")
+    vol_conf=bool(sig and rv1d is not None and rv1d>2.5)
+    if vol_conf: reasons.append(f"🔥 اختراق مؤكَّد بحجم ×{rv1d:.1f} من المتوسط (في أبحاثك: أقوى فئة، لكنها تعتمد على السوق الصاعد وتتركز في عملات قليلة)")
+    warnings=[]
+    if not sig:
+        if not gate: warnings.append("فلتر السوق مغلق: BTC تحت متوسط 200 يوم؛ النظام لا يشتري في هذه الحالة (قراءة مراقبة فقط — درجة C)")
+        else: warnings.append("لا اختراق بعد (درجة C): الإغلاق اليومي لم يتجاوز أعلى 20 يوماً"+(f"؛ المسافة {dist:+.2f}%" if dist is not None else ""))
+    if sig and abs(price-c)>0.03*c: warnings.append("السعر الحالي ابتعد أكثر من 3% عن إغلاق الإشارة؛ راجع الدخول")
+    if sig and lv["lev"]<min(prm["lev"],SYS_LEV_MAX): warnings.append(f"الرافعة خُفّضت إلى {lv['lev']}x لأن الوقف واسع ({lv['stop_pct']}%)")
+    warnings.append(f"مخاطرة رأس المال عند الوقف ≈ {lv['cap_risk_pct']}% (هامش {lv['margin_pct']:g}% × {lv['lev']}x × وقف {lv['stop_pct']}%)")
+    if prm.get("mode")=="ladder": warnings.append("الدخول من إشارة اتجاه يومي؛ التنفيذ بوقف 3% وأهداف 2/4/8/12% (بعد الهدف 1 يُنقل الوقف للدخول). الصفقة التي تنتهي بالوقف بعد تحقق الهدف 1 قد تكون تعادلاً أو ربحاً صغيراً — النتيجة النهائية تُعلن دائماً")
+    else: warnings.append("نظام اتجاهي: نسبة الربح التاريخية ≈ 40% فقط، والأرباح تأتي من صفقات كبيرة قليلة؛ الخسائر الصغيرة المتكررة جزء طبيعي منه")
+    return {"side":1,"grade":"A" if sig else "C","score":int(round(10*nmet/2.0))+(1 if vol_conf else 0),"opportunity":sig,"reasons":reasons,"warnings":warnings,
+            "factors":{"system":TREND_NAME,"conds_met":nmet,"conds_total":2,"trend":True,"gate":gate,"dist_h20":dist,"nn":nn,"rvol_1d":(round(rv1d,2) if rv1d is not None else None),"vol_confirmed":vol_conf,
+                       "atr_rank":None,"rvol_4h":None,"long_met":nmet,"short_met":0},
+            "conds":{1:[(n,bool(v)) for n,v in conds],-1:[]},"atr":atr,"lv":lv,"forced":not sig,"strategy":f"Ryma {TREND_NAME}",
+            "bar_t":int(d["t"].iloc[-1]),"signal_close":c,"confidence":None,"confidence_type":"not_calibrated",
+            "setup":TREND_NAME,"invalidation":"إغلاق يومي تحت الوقف المتحرك"}
 
 def sys_decision(sym,d4,price=None,params=None,d1h=None):
     """4H decision AS-OF the last closed bar of d4. Returns the same shape the bot's alerts/radars always used."""
@@ -1885,6 +1989,9 @@ def sys_decision(sym,d4,price=None,params=None,d1h=None):
 
 def _ryma_ai_decision(sym, df, df_1h, df_15m, price, deriv, ai_context):
     """ONE decision engine for everything (live scan, radars, golden, spot): the SYS long/short systems."""
+    prm0=sys_params()
+    if prm0.get("mode") in ("trend","ladder") and np.isfinite(float(price)) and float(price)>0:
+        return trend_decision(sym,(ai_context or {}).get("_df_1d"),float(price),prm0)
     d4=(ai_context or {}).get("_df_4h")
     if d4 is None or not np.isfinite(float(price)) or float(price)<=0: raise NoData(sym)
     return sys_decision(sym,d4,float(price),d1h=(ai_context or {}).get("_df_1h"))
@@ -1933,6 +2040,11 @@ def analyze(sym):
         d1=get_candles(sym,"1h",200,ttl=120,min_bars=60,preferred_source=source)
         ai_context["_df_1h"]=d1[d1["t"]+TF_MS["1h"]<=now_ms].reset_index(drop=True)
     except Exception as ex: log.debug("1H ATR frame unavailable %s: %s",sym,ex)
+    if sys_params().get("mode") in ("trend","ladder"):
+        try:
+            dd=get_candles(sym,"1d",320,ttl=300,min_bars=TREND_MIN_BARS)
+            ai_context["_df_1d"]=dd[dd["t"]+TF_MS["1d"]<=now_ms].reset_index(drop=True)
+        except Exception as ex: raise NoData(f"{sym}: شموع يومية غير متاحة ({str(ex)[:80]})")
     ai_context["timeframe_stack"]=["4h","1h"]
     ai_context["regime_1d"]=_ai_regime_from_df(df_d,"1d") if df_d is not None and len(df_d)>55 else None
     ai_context["regime_4h"]=_ai_regime_from_df(df_raw,"4h")
@@ -1953,14 +2065,18 @@ def analyze(sym):
         except Exception as ex: log.debug("pattern context %s/%s: %s",sym,pat_tf,ex)
     warnings=list(decision.get("warnings") or [])
     if degraded: warnings.append("مصدر الشموع بديل؛ تحقق من تطابق السعر مع منصة تنفيذك.")
+    if decision["factors"].get("trend"):
+        try:
+            vv=df_raw["volume"].astype(float); decision["factors"]["rvol_4h"]=round(float(vv.iloc[-1]/max(vv.iloc[-21:-1].mean(),1e-12)),2)
+        except Exception: pass
     warnings.append("القرار من أنظمة Ryma المستقلة (LONG: L_vol_break / SHORT: S_keltner على 4H) وليس نموذج تعلّم آلي؛ احتمالات ML للمعلومات فقط.")
     opp=bool(decision.get("opportunity"))
     return dict(sym=sym,tf=tf,exec_tf=lv.get("exec_tf",SYS_TF),timeframe_stack=["4h","1h"],df=df,side=side,strategy=decision["strategy"],
       rank={"A":2,"B":1,"C":0}.get(grade,0),grade=grade,setup=decision.get("setup",decision["strategy"]),
-      opportunity=opp,ok=int(decision["factors"].get("conds_met",0)),total=4,wait=False,forced=not opp,wait_reasons=warnings,
+      opportunity=opp,ok=int(decision["factors"].get("conds_met",0)),total=int(decision["factors"].get("conds_total",4)),wait=False,forced=not opp,wait_reasons=warnings,
       reasons=decision.get("reasons",[]),warnings=list(dict.fromkeys(warnings)),score=decision.get("score",0),
       confidence=None,confidence_type="not_calibrated",watch=None,trends={"1d":bias_d,"4h":0,"1h":0},
-      lv=lv,price=price,degraded=degraded,source=source,bar_t=bar_t,bar_t_1h=bar_t,
+      lv=lv,price=price,degraded=degraded,source=source,bar_t=int(decision.get("bar_t") or bar_t),bar_t_1h=bar_t,
       rsi=float(df.iloc[-1]["rsi"]) if pd.notna(df.iloc[-1]["rsi"]) else 50.0,
       macd=float(df.iloc[-1]["macd"]) if pd.notna(df.iloc[-1]["macd"]) else 0.0,
       candle=candle,trend=trend,trend_d=("down" if bias_d==-1 else ("up" if bias_d==1 else "range")),
@@ -2007,13 +2123,14 @@ def new_trade(sym,tf,side,lv,bar_t,grade,setup,size_pct=None,shadow=False,max_ho
     hold=max_hold_bars(tf,max_hold)
     ch=sys_cap_hours()
     expiry_ms=created_ms+(min(hold*TF_MS.get(tf,TF_MS["4h"]),ch*3600_000) if ch>0 else 365*86400_000)
+    if lv.get("mode")=="trend": hold=10**6; expiry_ms=created_ms+365*86400_000   # trend: no time cap, exit only by the trailing stop
     if lv.get("mode")=="scalp" and tf=="1h":
         next_t=(created_ms//3600_000+1)*3600_000        # live: manage from the next 1H bar (the forming bar predates the alert)
     else: next_t=int(bar_t)+TF_MS[tf]
     return dict(id=f"{sym}-{tf}-{bar_t}"+("-S" if shadow else ""),coin=sym,tf=tf,side=side,grade=grade,setup=setup,
                 entry=lv["entry"],sl=lv["sl"],original_sl=lv["sl"],risk=lv["risk"],shadow=bool(shadow),
                 size_pct=SYS_MARGIN_PCT if size_pct is None else size_pct,tps=[dict(t) for t in lv["tps"]],state="open",
-                system=lv.get("system","SYS"),mode=lv.get("mode","swing"),trail_atr=lv.get("trail_atr"),lev=lv.get("lev"),margin_pct=lv.get("margin_pct"),max_bars=hold,
+                system=lv.get("system","SYS"),nn=lv.get("nn"),mode=lv.get("mode","swing"),trail_atr=lv.get("trail_atr"),lev=lv.get("lev"),margin_pct=lv.get("margin_pct"),max_bars=hold,
                 wait=0,fill=lv["entry"],ext=lv["entry"],last_mark=None,remaining=1.0,realized=0.0,
                 bars=0,be=False,trail_on=False,mfe=0.0,mae=0.0,max_hold=hold,
                 created=created_ms,opened=created_ms,expires_at=expiry_ms,
@@ -2067,7 +2184,20 @@ def _scalp_step(p,o,h,l,c,ev):
     if p["bars"]>=int(p.get("max_bars") or max_hold_bars(p.get("tf"),p.get("max_hold"))): return close_at(p,c,"TIME",ev)
     return ev
 
-def trade_step(p,o,h,l,c,atr):
+def _trend_step(p,o,h,l,c,ev,mid):
+    """Daily trend management (identical in live tracker and /bt): ratchet the stop to the channel mid-point, then exit at the
+    daily CLOSE if it is below the stop. No intrabar stop, no time cap, reference levels are information only."""
+    p["ext"]=max(p["ext"],h)
+    for j,tp in enumerate(p["tps"]):
+        if not tp.get("hit") and h>=tp["px"]:
+            tp["hit"]=True; ev.append(dict(kind="TP",j=j+1,px=tp["px"],pct=tp["pct"],info=True))   # level touched (info): the trade stays open
+    if mid is not None and np.isfinite(mid) and mid>p["sl"]:
+        p["sl"]=float(mid)
+        if p["sl"]>p["original_sl"]: p["trail_on"]=True
+    if c<p["sl"]: return close_at(p,float(c),"TRAIL" if p["trail_on"] else "SL",ev)
+    return ev
+
+def trade_step(p,o,h,l,c,atr,mid=None):
     """One closed bar of SYS trade management (live tracker AND /bt use exactly this).
     Order: stop first (gap -> fills at open) -> trailing update from the bar's extreme using the bar's ATR -> time cap at close.
     Reference levels (REF) are informational only: they never close or change the trade."""
@@ -2078,6 +2208,7 @@ def trade_step(p,o,h,l,c,atr):
     fav,adv=(h,l) if s==1 else (l,h)
     p["mfe"]=max(p["mfe"],s*(fav-fill)/risk); p["mae"]=max(p["mae"],s*(fill-adv)/risk)
     if p.get("mode")=="scalp": return _scalp_step(p,o,h,l,c,ev)
+    if p.get("mode")=="trend": return _trend_step(p,o,h,l,c,ev,mid)
     if (s==1 and l<=p["sl"]) or (s==-1 and h>=p["sl"]):
         kind="TRAIL" if p["trail_on"] else "SL"
         stop_px=min(o,p["sl"]) if s==1 else max(o,p["sl"])      # a gap through the stop fills at the open
@@ -2114,6 +2245,7 @@ def smart_cleanup_trades():
             # not archived here using stale partial realized P/L after a restart.
             if now_ms>=_trade_expiry_ms(p,now_ms):
                 continue
+            if p.get("mode")=="trend": continue        # trend trades are never closed by age / profit-take; only the trailing stop exits
             age_days=(now_ms-p.get("created",now_ms))/(DAY*1000)
             cur_r=float(p.get("realized",0.0) or 0.0)
             fill=float(p.get("fill") or p.get("entry") or 0.0)
@@ -2210,9 +2342,14 @@ def check_signals_sync():
                     if int(time.time()*1000)>=_trade_expiry_ms(p):
                         continue
                     rows=d[d["t"]>=p["next_t"]]
+                    midmap=None
+                    if p.get("mode")=="trend":
+                        rows=rows[rows["t"]+TF_MS[tf]<=int(time.time()*1000)]          # closed daily bars only
+                        nn_=int(p.get("nn") or 20)
+                        midmap=dict(zip(d["t"].tolist(),(((d["high"].rolling(nn_).max()+d["low"].rolling(nn_).min())/2)).tolist()))
                     for row in rows.itertuples():
                         if p.get("state") not in ("pending","open"): break
-                        ev=trade_step(p,row.open,row.high,row.low,row.close,row.atr)
+                        ev=trade_step(p,row.open,row.high,row.low,row.close,row.atr,mid=(midmap.get(row.t) if midmap else None))
                         p["next_t"]=int(row.t)+TF_MS[tf]
                         notes += [(coin,tf,p["side"],e,p.get("R"),p["id"]) for e in ev if e["kind"]!="DONE"]
                         if p["state"] in ("closed","expired"): break
@@ -3354,7 +3491,8 @@ def can_track(res):
 
 def track_signal(res,shadow=False):
     sz=RISK_SIZE.get(res["grade"],0.02)
-    tf=res.get("exec_tf") or res["tf"]          # SYS trades are managed on 4H bars
+    tf=res.get("exec_tf") or res["tf"]          # SYS trades are managed on their own bars (4H, or 1D for the trend plan)
+    if (res.get("factor_scores") or {}).get("trend") and not res.get("opportunity"): shadow=True    # grade-C watch reads are tracked as shadow only
     p=new_trade(res["sym"],tf,res["side"],res["lv"],res["bar_t"],res["grade"],"RADAR" if shadow else res["setup"],
                 size_pct=sz,shadow=shadow)
     p["source"]=normalize_futures_source(res.get("source","binance_fut"))
@@ -3675,7 +3813,7 @@ def render_result_card(coin,tf,side,e,trade):
     ax.text(0.5,0.68,f"{coin}/USDT  ·  {'LONG' if side==1 else 'SHORT'}  ·  {tf.upper()}",ha="center",va="center",color="#e2e8f0",fontsize=20,fontweight="bold",zorder=4)
     ax.text(0.5,0.50,titles.get(kind,kind),ha="center",va="center",color=accent,fontsize=36,fontweight="bold",zorder=4,path_effects=glow)
     lines=[]
-    if kind=="TP": lines.append(f"Move: {float(e.get('pct',0)):+.2f}%  (partial exit)")
+    if kind=="TP": lines.append(f"Move: {float(e.get('pct',0)):+.2f}%  ("+("level reached, trade still open" if e.get("info") else "partial exit")+")")
     if closed: lines.append(f"Result: {rr:+.2f} R")
     for k,line in enumerate(lines):
         ax.text(0.5,0.32-0.08*k,line,ha="center",va="center",color="#e2e8f0",fontsize=18,zorder=4)
@@ -4237,7 +4375,109 @@ def sys_replay(sym,d4,params=None,parity=False,d1=None):
                     if p["state"]=="closed": _record(p,i); p=None
     return trades,data_start,data_end   # a trade still open at the end of data is not counted
 
+_TREND_BT_CACHE={}
+def _trend_frames(sym,years=2.0):
+    """Daily linear-futures history (+warm-up for the SMA200 gate). Returns (raw1d, source)."""
+    years=min(max(float(years),0.1),5.0)
+    bars=int(years*365)+TREND_WARM+30
+    rows,source=v10_futures_history(sym,"1d",bars,minimum_override=TREND_WARM+30)
+    raw=_rows_to_df(rows,"1d",bars)
+    if len(raw)<TREND_WARM+30: raise NoData(f"{sym}: شموع يومية غير كافية ({len(raw)}/{TREND_WARM+30})")
+    return raw,normalize_futures_source(source)
+
+def _trend_gate_map(years):
+    """day-index -> BTC close > SMA200 (as-of that day's close). Cached 1h per span."""
+    key=round(float(years),2); hit=_TREND_BT_CACHE.get(key)
+    if hit and time.time()-hit[0]<3600: return hit[1]
+    bars=int(min(max(float(years),0.1),5.0)*365)+TREND_WARM+280
+    rows,_src=v10_futures_history("BTC","1d",bars,minimum_override=TREND_GATE_N+40)
+    b=_rows_to_df(rows,"1d",bars); c=b["close"].astype(float); g=(c>c.rolling(TREND_GATE_N).mean()).to_numpy()
+    gm={int(t)//TF_MS["1d"]:bool(v) for t,v in zip(b["t"].to_numpy("int64"),g)}
+    _TREND_BT_CACHE[key]=(time.time(),gm); return gm
+
+def sys_replay_trend(sym,d1,gate_map,params=None,parity=False):
+    """Replay of the LIVE daily trend plan: signal on the closed daily bar i (BTC gate AND close > 20d high); entry at the open of bar
+    i+1 (+slippage); stop/levels = sys_levels (same as live); management = trade_step -> _trend_step (same as live).
+    parity=True enters at close[i] with no slippage, reproducing the research replay (trend2.py). One position per symbol."""
+    prm=params or sys_params({"mode":"trend"})
+    d=d1.reset_index(drop=True); n=len(d)
+    if n<TREND_WARM+30: return [],0,0
+    H,M=trend_arrays(d); a=trend_atr(d)
+    t=d["t"].to_numpy("int64"); o=d["open"].to_numpy(float); h=d["high"].to_numpy(float)
+    l=d["low"].to_numpy(float); c=d["close"].to_numpy(float)
+    step=TF_MS["1d"]; first=TREND_WARM
+    data_start,data_end=int(t[first]),int(t[-1])+step
+    trades=[]; p=None; ent_i=0
+    def _record(p,k):
+        gross=round(p["realized"],4)
+        trades.append(dict(coin=sym,sym=sym,t=int(t[ent_i]),signal_t=int(t[ent_i-1]),exit_t=int(t[k])+step,R=p["R"],R_nofund=p["R_nofund"],gross_R=gross,
+            exit=p["result"],bars=p["bars"],tps=0,cost=round(gross-p["R"],4),grade=p["grade"],score=10,side=1,setup=p["setup"],
+            strategy=f"Ryma {p['setup']}",risk_pct=round(100*p["risk"]/p["fill"],4),hours=p["bars"]*24.0,entry=p["fill"],exit_px=p.get("exit_px"),
+            sl0=p["original_sl"],lev=p.get("lev"),mae_r=round(p["mae"],3),mfe_r=round(p["mfe"],3),nn=p.get("nn"),
+            data_start=data_start,data_end=data_end,signal_tf="1d",trigger_tf="1d",regime_tf="1d"))
+    for i in range(first,n):
+        if p is not None:
+            trade_step(p,o[i],h[i],l[i],c[i],a[i],mid=M[p["nn"]][i])
+            if p["state"]=="closed": _record(p,i); p=None
+            continue
+        if i+1>=n or not np.isfinite(H[20][i]): continue
+        if gate_map.get(int(t[i])//step,False) and c[i]>H[20][i]:
+            nn=trend_pick(c[i],H,i); fill=float(c[i]) if parity else float(o[i+1])*(1+REAL_SLIP)
+            lv=sys_levels(fill,1,float(a[i]) if np.isfinite(a[i]) and a[i]>0 else fill*0.04,prm,stop_px=float(M[nn][i]),nn=nn)
+            p=new_trade(sym,"1d",1,lv,int(t[i]),"A",TREND_NAME); p["max_bars"]=10**6; ent_i=i+1
+    return trades,data_start,data_end   # a trade still open at the end of data is not counted
+
+def sys_replay_ladder(sym,d1,raw1,gate_map,params=None):
+    """Ladder plan replay: daily trend signal on closed daily bar i -> entry at the open of the first 1H bar after it closes (+slippage);
+    stop 3% / targets 2-4-8-12% from sys_levels; managed with the SAME trade_step on 1H bars (stop first, targets, BE after TP1, cap_h)."""
+    prm=params or sys_params({"mode":"ladder"})
+    d=d1.reset_index(drop=True); n=len(d)
+    if n<TREND_WARM+30 or raw1 is None or len(raw1)<500: return [],0,0
+    H,M=trend_arrays(d); a=trend_atr(d); t=d["t"].to_numpy("int64"); c=d["close"].to_numpy(float)
+    r=raw1.reset_index(drop=True); t1=r["t"].to_numpy("int64"); o1=r["open"].to_numpy(float); h1=r["high"].to_numpy(float)
+    l1=r["low"].to_numpy(float); c1=r["close"].to_numpy(float)
+    D1,H1=TF_MS["1d"],TF_MS["1h"]; first=TREND_WARM
+    data_start=max(int(t[first])+D1,int(t1[1])); data_end=int(t1[-1])+H1
+    cap=10**6 if prm["cap_h"]<=0 else int(prm["cap_h"])
+    trades=[]; next_free=0
+    for i in range(first,n-1):
+        if not (np.isfinite(H[20][i]) and gate_map.get(int(t[i])//D1,False) and c[i]>H[20][i]): continue
+        sig_close=int(t[i])+D1
+        if sig_close<max(next_free,data_start): continue
+        k=int(np.searchsorted(t1,sig_close,side="left"))
+        if k<2 or k>=len(t1)-1 or int(t1[k])-sig_close>H1: continue
+        fill=float(o1[k])*(1+REAL_SLIP)
+        lv=sys_levels(fill,1,float(a[i]) if np.isfinite(a[i]) and a[i]>0 else fill*0.04,prm)
+        p=new_trade(sym,"1h",1,lv,int(t1[k-1]),"A",LADDER_NAME); p["max_bars"]=cap
+        m=k
+        while m<len(t1) and p["state"] in ("pending","open"):
+            trade_step(p,o1[m],h1[m],l1[m],c1[m],0.0); m+=1
+        if p["state"]!="closed": break
+        gross=round(p["realized"],4)
+        trades.append(dict(coin=sym,sym=sym,t=int(t1[k]),signal_t=sig_close,exit_t=int(t1[m-1])+H1,R=p["R"],R_nofund=p["R_nofund"],gross_R=gross,
+            exit=p["result"],bars=p["bars"],tps=sum(1 for x in p["tps"] if x["hit"]),cost=round(gross-p["R"],4),grade="A",score=10,side=1,
+            setup=LADDER_NAME,strategy=f"Ryma {LADDER_NAME}",risk_pct=round(100*p["risk"]/p["fill"],4),hours=p["bars"],entry=p["fill"],
+            exit_px=p.get("exit_px"),sl0=p["original_sl"],lev=p.get("lev"),mae_r=round(p["mae"],3),mfe_r=round(p["mfe"],3),
+            data_start=data_start,data_end=data_end,signal_tf="1d",trigger_tf="1h",regime_tf="1d"))
+        next_free=int(t1[m-1])+H1
+    return trades,data_start,data_end
+
 def backtest_symbol(sym,years=2.0,params=None):
+    if (params or sys_params()).get("mode")=="ladder":
+        raw,source=_trend_frames(sym,years)
+        b1=int(min(max(float(years),0.1),4.0)*365*24)+TREND_WARM*24
+        rows1,_s1=v10_futures_history(sym,"1h",b1,preferred_source=source,minimum_override=500)
+        raw1=_rows_to_df(rows1,"1h",b1)
+        trades,a,b=sys_replay_ladder(sym,raw,raw1,_trend_gate_map(years),params or sys_params())
+        for tr in trades: tr["data_source"]=source
+        if not a: raise NoData(f"{sym}: تاريخ غير كافٍ للتشغيل")
+        return trades,a,b
+    if (params or sys_params()).get("mode")=="trend":
+        raw,source=_trend_frames(sym,years)
+        trades,a,b=sys_replay_trend(sym,raw,_trend_gate_map(years),params or sys_params())
+        for tr in trades: tr["data_source"]=source
+        if not a: raise NoData(f"{sym}: تاريخ غير كافٍ للتشغيل")
+        return trades,a,b
     raw,source,raw1=_sys_frames(sym,years,need_1h=(params or sys_params()).get("mode")=="scalp")
     trades,a,b=sys_replay(sym,raw,params,d1=raw1)
     for tr in trades: tr["data_source"]=source
@@ -4264,7 +4504,7 @@ def backtest_many(symbols,years=2.0,max_workers=1,params=None):
             tmin=a if tmin is None else min(tmin,a); tmax=b if tmax is None else max(tmax,b)
     return per,tmin,tmax,errors
 
-SYS_MAX_CONCURRENT=8     # portfolio simulation: at most 8 positions x 10% margin = 80% of capital in use
+SYS_MAX_CONCURRENT=3     # at most 3 positions x 10% margin = 30% of capital in use (trend entries cluster when BTC turns up)
 
 def sys_portfolio(trades,max_open=SYS_MAX_CONCURRENT,start=1.0):
     """Capital-level simulation with YOUR sizing: every trade uses 10% of CURRENT equity as margin at its own leverage
@@ -4310,6 +4550,13 @@ def bt_report(per,tmin,tmax,label,errors=None,params=None):
            f"⚙️ الوضع: {prm.get('mode','scalp')} | حد زمني: {cap} | رافعة: {prm['lev']}x (سقف {SYS_LEV_MAX}x، وتنخفض تلقائياً إن كان الوقف واسعاً) | هامش {SYS_MARGIN_PCT*100:g}% لكل صفقة",
            f"💸 رسوم {REAL_FEE*100:.2f}% + انزلاق {REAL_SLIP*100:.2f}% لكل جهة + تمويل تقديري {FUNDING_8H*100:.3f}%/8س يُعرض منفصلاً. الوقف فعّال من شمعة الدخول نفسها.",
            "🧪 تقسيم زمني لكل عملة 2/3 TRAIN و1/3 TEST. القواعد ثابتة من أبحاثك وغير مضبوطة على هذه البيانات."]
+    if prm.get("mode")=="ladder":
+        lines[2]="🧠 المُختبَر = نفس كود النظام الحي: إشارة اتجاه يومي LONG (BTC فوق SMA200 + إغلاق فوق أعلى 20 يوماً) بتنفيذ سلّم الأهداف (T_ladder)."
+        lines[3]=f"🕯️ الدخول عند افتتاح أول شمعة 1H بعد إغلاق الشمعة اليومية، وقف {LADDER_STOP*100:g}%، أهداف {'/'.join(f'{x*100:g}' for x in LADDER_TPS)}% بنسب 40/30/20/10، نقل الوقف للدخول بعد الهدف 1، أقصى مدة {prm['cap_h']} ساعة."
+    if prm.get("mode")=="trend":
+        lines[2]="🧠 المُختبَر = نفس كود النظام الحي: اتجاه يومي LONG فقط (T_trend1d): فلتر BTC فوق SMA200 + إغلاق فوق أعلى 20 يوماً (قناة 20/40/80 المتكيفة)."
+        lines[3]="🕯️ الدخول عند افتتاح الشمعة اليومية التالية، الوقف = منتصف القناة (يرتفع ولا ينزل)، الخروج عند إغلاق يومي تحت الوقف، بلا هدف ثابت ولا حد زمني."
+        lines[4]=f"⚙️ الوضع: trend | رافعة: {prm['lev']}x (سقف {SYS_LEV_MAX}x، وتنخفض تلقائياً إن كان الوقف واسعاً) | هامش {SYS_MARGIN_PCT*100:g}% من رأس المال | حد أقصى {SYS_MAX_CONCURRENT} صفقات متزامنة في المحفظة"
     if str(label).upper().startswith("TOP"):
         lines.append("⚠️ قائمة TOP مبنية على سيولة اليوم؛ فيها انحياز بقاء (survivorship).")
     if not allt:
@@ -4323,9 +4570,12 @@ def bt_report(per,tmin,tmax,label,errors=None,params=None):
         if allt:
             gross=float(np.mean([x["gross_R"] for x in allt])); nof=float(np.mean([x["R_nofund"] for x in allt]))
             lines.append(f"🧮 قبل التكلفة {gross:+.3f}R | بعد الرسوم والانزلاق {nof:+.3f}R | بعد التمويل التقديري {ma['avg']:+.3f}R  (متوسط/صفقة)")
-            lines.append(f"⏱ متوسط مدة الصفقة {np.mean([x['hours'] for x in allt]):.1f} ساعة | وصول TP1: {metrics(allt)['tp1']}%")
+            if prm.get("mode")=="trend":
+                lines.append(f"⏱ وسيط مدة الصفقة {np.median([x['hours'] for x in allt])/24:.0f} يوماً | متوسط {np.mean([x['hours'] for x in allt])/24:.1f} يوماً")
+            else:
+                lines.append(f"⏱ متوسط مدة الصفقة {np.mean([x['hours'] for x in allt]):.1f} ساعة | وصول TP1: {metrics(allt)['tp1']}%")
         lines.append("")
-        for side,name in ((1,"LONG L_vol_break"),(-1,"SHORT S_keltner")):
+        for side,name in (((1,"LONG T_trend1d"),) if prm.get("mode")=="trend" else ((1,"LONG T_ladder"),) if prm.get("mode")=="ladder" else ((1,"LONG L_vol_break"),(-1,"SHORT S_keltner"))):
             for lbl,rows in (("كل الفترة",[x for x in allt if int(x['side'])==side]),("TEST",[x for x in te if int(x['side'])==side])):
                 if rows:
                     m=metrics(rows); lines.append(f"{name} [{lbl}]: n={m['n']} · WR {m['wr']}% · PF {m['pf']} · {m['total']:+}R · متوسط {m['avg']:+}R")
