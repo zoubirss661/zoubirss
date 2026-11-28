@@ -5392,14 +5392,20 @@ def _exp_get(url,params,tries=5):
         except Exception: time.sleep(1+k)
     return None
 
+_EXP_BINANCE_DOWN=[False]
+
 def _exp_klines(sym,interval,bars,tf_ms):
     """يرجع (rows, complete). rows: قوائم كلاينز Binance الخام، بدون الشمعة غير المغلقة."""
     out,end,complete=[],None,True
+    if _EXP_BINANCE_DOWN[0]: return [],False        # Binance unreachable from this server: go straight to the fallback venues
     while len(out)<bars:
         p={"symbol":f"{sym}USDT","interval":interval,"limit":1000}
         if end: p["endTime"]=end
         data=_exp_get(f"{BINANCE_FAPI_BASE}/fapi/v1/klines",p); time.sleep(EXP_PACE)
-        if data is None: complete=False; break          # فشل الطلب: بيانات ناقصة
+        if data is None:
+            complete=False
+            if not out: _EXP_BINANCE_DOWN[0]=True        # first request failed -> remember, do not waste minutes per symbol
+            break                                         # فشل الطلب: بيانات ناقصة
         if not isinstance(data,list) or not data: break # [] = بداية التاريخ
         out=data+out; end=int(data[0][0])-1
         if len(data)<1000: break
@@ -5421,6 +5427,7 @@ def _exp_funding(sym,years):
 
 def exp_collect(syms,tmp,lite,progress=None):
     import csv
+    _EXP_BINANCE_DOWN[0]=False
     meta=dict(version=BOT_VERSION,created_utc=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
               lite=bool(lite),symbols={},failed=[])
     sets=[("4h","4h",14_400_000,EXP_4H_BARS if not lite else 6900),("1d","1d",86_400_000,EXP_1D_BARS)]
@@ -5433,11 +5440,20 @@ def exp_collect(syms,tmp,lite,progress=None):
         try:
             for name,interval,tfms,bars in sets:
                 rows,ok=_exp_klines(sy,interval,bars,tfms)
+                src="binance_usdm"
+                if len(rows)<50:     # Binance blocked/empty from this server -> same futures fallback the backtest uses (OKX/Bybit/...)
+                    try:
+                        fb,src=v10_futures_history(sy,interval,bars,minimum_override=50)
+                        now_ms=int(time.time()*1000)
+                        rows=[[int(r[0]),r[1],r[2],r[3],r[4],r[5],"","","","",""] for r in sorted(fb,key=lambda z:z[0]) if int(r[0])+tfms<=now_ms][-bars:]
+                        ok=True
+                    except Exception as ex_fb:
+                        raise ValueError(f"{name}: بيانات قليلة (Binance + بدائل: {str(ex_fb)[:60]})")
                 if len(rows)<50: raise ValueError(f"{name}: بيانات قليلة")
                 with open(os.path.join(tmp,name,f"{sy}.csv"),"w",newline="") as f:
                     w=csv.writer(f); w.writerow(["t","open","high","low","close","volume","quote_volume","trades","taker_buy_base","taker_buy_quote"])
                     for k in rows: w.writerow([k[0],k[1],k[2],k[3],k[4],k[5],k[7],k[8],k[9],k[10]])
-                info[name]=dict(bars=len(rows),first=int(rows[0][0]),last=int(rows[-1][0]),complete=bool(ok))
+                info[name]=dict(bars=len(rows),first=int(rows[0][0]),last=int(rows[-1][0]),complete=bool(ok),source=src)
             fr=_exp_funding(sy,EXP_FUND_YEARS)
             with open(os.path.join(tmp,"funding",f"{sy}.csv"),"w",newline="") as f:
                 w=csv.writer(f); w.writerow(["fundingTime","fundingRate","markPrice"])
@@ -5452,7 +5468,7 @@ def exp_collect(syms,tmp,lite,progress=None):
 EXP_README="""Ryma research data (public Binance USDT-M futures data only)
 - t / fundingTime: milliseconds since epoch, UTC. Candle t = OPEN time.
 - Only CLOSED candles are included (the forming candle is dropped).
-- klines columns: t,open,high,low,close,volume,quote_volume,trades,taker_buy_base,taker_buy_quote
+- klines columns: t,open,high,low,close,volume,quote_volume,trades,taker_buy_base,taker_buy_quote (last 4 are empty when the data came from a fallback venue; meta.json says which source per symbol)
 - funding columns: fundingTime,fundingRate,markPrice (every 8h)
 - 15m history is about six months; 1h about 1.5 years; 4h/daily/funding about five years.
 - Symbols = top by current 24h volume (survivorship bias: coins that died are missing; new coins have short history).
