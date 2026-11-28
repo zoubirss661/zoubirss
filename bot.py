@@ -244,6 +244,7 @@ SYS_MIN_BARS_TREND=150       # 4H context frame for the trend plan (chart / patt
 TREND_WARM=210               # replay warm-up (gate needs 200 daily bars)
 TREND_REF_PCT=(0.02,0.04,0.08,0.12)   # reference levels (+2/+4/+8/+12%): shown as targets and ticked when touched; the trend trade itself exits only by the trailing stop
 TREND_NAME="T_trend1d"
+SHOW_SIZING=_e("SHOW_SIZING","0")=="1"   # default OFF: no margin / leverage / capital-risk text in signals or /bt (results in R and price % only). SHOW_SIZING=1 brings it back
 LADDER_STOP=0.03                    # ladder plan: hard stop 3% under entry (2% was too tight on your data: PF 1.2, avg +0.2%)
 LADDER_TPS=(0.02,0.04,0.08,0.12)    # real targets 2/4/8/12% ; 40/30/20/10% of the position ; stop -> entry after TP1
 LADDER_FRACS=(0.40,0.30,0.20,0.10)
@@ -1847,6 +1848,10 @@ def sys_hold_txt(lang="ar"):
     return ("no time cap" if lang=="en" else "بلا حد زمني") if ch<=0 else (f"{ch}h" if lang=="en" else f"{ch} ساعة")
 
 def sys_info_lines(lv,lang="ar"):
+    out=_sys_info_lines_full(lv,lang)
+    return out if SHOW_SIZING else [x for x in out if not x.lstrip().startswith("⚙️")]
+
+def _sys_info_lines_full(lv,lang="ar"):
     """Exit / leverage / capital-risk lines shown on every alert."""
     if not lv or "lev" not in lv: return []
     scalp=lv.get("mode")=="scalp"
@@ -1951,8 +1956,8 @@ def trend_decision(sym,d1,price=None,params=None,gate_state=None):
         else: warnings.append("لا اختراق بعد (درجة C): الإغلاق اليومي لم يتجاوز أعلى 20 يوماً"+(f"؛ المسافة {dist:+.2f}%" if dist is not None else ""))
     if sig and abs(price-c)>0.03*c: warnings.append("السعر الحالي ابتعد أكثر من 3% عن إغلاق الإشارة؛ راجع الدخول")
     if len(d)<80: warnings.append(f"🆕 عملة حديثة: {len(d)} يوماً فقط من التاريخ؛ لا يوجد سجل كافٍ ولم تُختبر العملات الجديدة في أبحاثك — مخاطرة أعلى، خفّض الحجم")
-    if sig and lv["lev"]<min(prm["lev"],SYS_LEV_MAX): warnings.append(f"الرافعة خُفّضت إلى {lv['lev']}x لأن الوقف واسع ({lv['stop_pct']}%)")
-    warnings.append(f"مخاطرة رأس المال عند الوقف ≈ {lv['cap_risk_pct']}% (هامش {lv['margin_pct']:g}% × {lv['lev']}x × وقف {lv['stop_pct']}%)")
+    if SHOW_SIZING and sig and lv["lev"]<min(prm["lev"],SYS_LEV_MAX): warnings.append(f"الرافعة خُفّضت إلى {lv['lev']}x لأن الوقف واسع ({lv['stop_pct']}%)")
+    if SHOW_SIZING: warnings.append(f"مخاطرة رأس المال عند الوقف ≈ {lv['cap_risk_pct']}% (هامش {lv['margin_pct']:g}% × {lv['lev']}x × وقف {lv['stop_pct']}%)")
     if prm.get("mode")=="ladder": warnings.append("الدخول من إشارة اتجاه يومي؛ التنفيذ بوقف 3% وأهداف 2/4/8/12% (بعد الهدف 1 يُنقل الوقف للدخول). الصفقة التي تنتهي بالوقف بعد تحقق الهدف 1 قد تكون تعادلاً أو ربحاً صغيراً — النتيجة النهائية تُعلن دائماً")
     else: warnings.append("نظام اتجاهي: نسبة الربح التاريخية ≈ 40% فقط، والأرباح تأتي من صفقات كبيرة قليلة؛ الخسائر الصغيرة المتكررة جزء طبيعي منه")
     return {"side":1,"grade":"A" if sig else ("B" if early else "C"),"score":(8 if early else 6 if setupc else int(round(10*nmet/2.0))+(1 if vol_conf else 0)),"opportunity":sig,"reasons":reasons,"warnings":warnings,
@@ -1996,9 +2001,9 @@ def sys_decision(sym,d4,price=None,params=None,d1h=None):
             warnings.append(f"المسافة إلى قناة كلتنر السفلية: {100*(info['kcdn']/info['close']-1):+.2f}%")
     if opp and weak: warnings.append(f"{base} من العملات الضعيفة تاريخياً لنظام {cfg['name']} في أبحاثك؛ الدرجة B")
     if opp and abs(price-info["close"])>0.75*atr: warnings.append("السعر الحالي ابتعد أكثر من 0.75×ATR عن إغلاق الإشارة؛ راجع الدخول")
-    if opp and lv["lev"]<min(prm["lev"],SYS_LEV_MAX): warnings.append(f"الرافعة خُفّضت إلى {lv['lev']}x لأن الوقف واسع ({lv['stop_pct']}%)")
+    if SHOW_SIZING and opp and lv["lev"]<min(prm["lev"],SYS_LEV_MAX): warnings.append(f"الرافعة خُفّضت إلى {lv['lev']}x لأن الوقف واسع ({lv['stop_pct']}%)")
     if lv.get("mode")=="scalp" and a1 is None: warnings.append("شموع 1H غير متاحة؛ الوقف والأهداف مقدّرة من ATR 4H")
-    warnings.append(f"مخاطرة رأس المال عند الوقف ≈ {lv['cap_risk_pct']}% (هامش {lv['margin_pct']:g}% × {lv['lev']}x × وقف {lv['stop_pct']}%)")
+    if SHOW_SIZING: warnings.append(f"مخاطرة رأس المال عند الوقف ≈ {lv['cap_risk_pct']}% (هامش {lv['margin_pct']:g}% × {lv['lev']}x × وقف {lv['stop_pct']}%)")
     return {"side":side,"grade":grade,"score":score,"opportunity":opp,"reasons":reasons,"warnings":warnings,
             "factors":{"system":cfg["name"],"conds_met":nmet[side],"conds_total":4,"atr_rank":round(info["atr_rank"],3) if np.isfinite(info["atr_rank"]) else None,
                        "rvol_4h":round(info["rvol"],2) if np.isfinite(info["rvol"]) else None,
@@ -4585,7 +4590,7 @@ def bt_report(per,tmin,tmax,label,errors=None,params=None):
     if prm.get("mode")=="trend":
         lines[2]="🧠 المُختبَر = نفس كود النظام الحي (T_trend1d، LONG فقط، فلتر BTC فوق SMA200): A اختراق أعلى 20 يوماً (قناة 20/40/80)، B إعداد مبكر قبل الاختراق بحجم ≥1.5×، C إعداد اتجاه تحت الاختراق بـ0–8% وفوق EMA50."
         lines[3]="🕯️ الدخول عند افتتاح الشمعة اليومية التالية، الوقف = منتصف القناة (يرتفع ولا ينزل)، الخروج عند إغلاق يومي تحت الوقف، بلا هدف ثابت ولا حد زمني."
-        lines[4]=f"⚙️ الوضع: trend | رافعة: {prm['lev']}x (سقف {SYS_LEV_MAX}x، وتنخفض تلقائياً إن كان الوقف واسعاً) | هامش {SYS_MARGIN_PCT*100:g}% من رأس المال | حد أقصى {SYS_MAX_CONCURRENT} صفقات متزامنة في المحفظة"
+        lines[4]=(f"⚙️ الوضع: trend | رافعة: {prm['lev']}x (سقف {SYS_LEV_MAX}x، وتنخفض تلقائياً إن كان الوقف واسعاً) | هامش {SYS_MARGIN_PCT*100:g}% من رأس المال | حد أقصى {SYS_MAX_CONCURRENT} صفقات متزامنة في المحفظة" if SHOW_SIZING else "⚙️ الوضع: trend | النتائج بالوحدة R وبنسبة تحرك السعر (بدون رافعة أو حجم)")
     if str(label).upper().startswith("TOP"):
         lines.append("⚠️ قائمة TOP مبنية على سيولة اليوم؛ فيها انحياز بقاء (survivorship).")
     if not allt:
@@ -4621,7 +4626,7 @@ def bt_report(per,tmin,tmax,label,errors=None,params=None):
             lines.append("أفضل: "+" | ".join(f"{c} {m['total']:+.1f}R (n={m['n']})" for c,m in bysym[::-1][:4]))
         for lbl,rows in (("كل الفترة",allt),("TEST فقط",te)):
             pf=sys_portfolio(rows)
-            if pf["taken"]:
+            if SHOW_SIZING and pf["taken"]:
                 lines.append(f"💼 محفظة بهامش {SYS_MARGIN_PCT*100:g}% ورافعة النظام [{lbl}]: {pf['taken']} صفقة (تخطّي {pf['skipped']} لامتلاء {SYS_MAX_CONCURRENT} مراكز) → "
                              f"{pf['ret_pct']:+}% | أقصى تراجع {pf['max_dd_pct']}% | أسوأ صفقة {pf['worst_trade_pct']}% من رأس المال | تصفيات {pf['liquidations']}")
         if prm.get("mode") in ("trend","ladder") and allt:
@@ -4630,7 +4635,7 @@ def bt_report(per,tmin,tmax,label,errors=None,params=None):
             span=max(1,round((tmax-tmin)/(30.4*86400000))) if tmin and tmax else 0
             lines += ["",f"⚠️ تركّز: أكبر صفقة = {100*Rs[0]/tot:.0f}% من إجمالي R ({Rs[0]:+.1f}R)، ووسيط الصفقة {float(np.median(Rs)):+.2f}R؛ الصفقات تأتي في أشهر محددة ({months} شهراً فيها صفقات من أصل {span}) لأن فلتر BTC يغلق في السوق الهابط."]
         lines += ["",f"الحكم: {bt_verdict(mt,me)}",
-                  "ℹ️ الأرقام تاريخية بتكلفة تقديرية وبلا تمويل فعلي ولا تضمن المستقبل. نتائج أبحاثك كانت بمخاطرة 1%؛ هنا هامش 10% × رافعة فالتذبذب والتراجع أكبر بكثير."]
+                  "ℹ️ الأرقام تاريخية بتكلفة تقديرية وبلا تمويل فعلي ولا تضمن المستقبل. "+("نتائج أبحاثك كانت بمخاطرة 1%؛ هنا هامش 10% × رافعة فالتذبذب والتراجع أكبر بكثير." if SHOW_SIZING else "الأرقام بالوحدة R (1R = المسافة من الدخول إلى الوقف الأولي)."),]
     if errors:
         lines += ["","⚠️ أسباب الفشل:"]+[f"• {s}: {str(e)[:110]}" for s,e in list(errors.items())[:5]]
     return "\n".join(lines),""
@@ -5484,8 +5489,8 @@ async def _run_bt(update,ctx,syms,label,years):
     try:
         label=f"{label} · {years:g}y"
         wait=await update.message.reply_text(
-            f"⏳ Backtest SYS على {len(syms)} عملة · {years:g} سنة\nنظام LONG ونظام SHORT على 4H — نفس الكود الحي.")
-        per,a,b,errors=await asyncio.to_thread(backtest_many,syms,years,1)
+            f"⏳ Backtest SYS على {len(syms)} عملة · {years:g} سنة\n"+("نظام الاتجاه اليومي T_trend1d (A/B/C) — نفس الكود الحي."+(" قد يستغرق عدة دقائق." if len(syms)>50 else "") if sys_params().get("mode")=="trend" else "نظام LONG ونظام SHORT على 4H — نفس الكود الحي."))
+        per,a,b,errors=await asyncio.to_thread(backtest_many,syms,years,(1 if len(syms)<=20 else 3))
         text,_=bt_report(per,a,b,label,errors)
         await wait.edit_text(text[:4000],link_preview_options=NO_PREVIEW)
         rows=[dict(x) for tr in (per or {}).values() for x in (tr or []) if isinstance(x,dict)]
@@ -5505,11 +5510,13 @@ async def _run_bt(update,ctx,syms,label,years):
 
 @admin_only
 async def cmd_bt(update,ctx):
-    """/bt [SYMBOL|ALL|TOP50] [2y|1y|365d] — backtest of the NEW long/short systems (default 2 years)."""
+    """/bt [SYMBOL|ALL|TOPn] [2y|1y|365d] — backtest of the NEW systems (ALL = your 17 research coins; TOP200 / TOP500 = the top-n liquid coins; default 2 years)."""
     arg=ctx.args[0].upper() if ctx.args else "ALL"
     years=_parse_bt_span(ctx.args[1] if len(ctx.args)>1 else None,2.0)
     if arg in ("ALL",""): syms,label=list(COINS),"ALL"
-    elif arg in ("TOP","TOP50"): syms,label=await asyncio.to_thread(top_symbols,50),"TOP50"
+    elif arg=="TOP" or (arg.startswith("TOP") and (arg[3:]=="" or arg[3:].isdigit())):
+        k=int(arg[3:]) if arg[3:].isdigit() else 50; k=max(5,min(k,500))     # /bt TOP200 , /bt TOP500 ...
+        syms,label=await asyncio.to_thread(top_symbols,k),f"TOP{k}"
     else: syms,label=[clean_symbol(arg)],clean_symbol(arg)
     await _run_bt(update,ctx,syms,label,years)
 
