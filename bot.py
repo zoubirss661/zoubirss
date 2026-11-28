@@ -216,7 +216,7 @@ FEE, SLIP = 0.0008, 0.0005
 TF_MS = {"15m":900_000,"30m":1_800_000,"1h":3_600_000,"4h":14_400_000,"1d":86_400_000}
 CANDLE_TTL, PRICE_TTL = 180, 45
 MIN_BARS = 215; CHART_BARS = 90; SCAN_WORKERS = 4; MAX_OPEN = 100
-VIP_POSTS_PER_CYCLE = 5; FREE_POSTS_PER_CYCLE = 10; FREE_MAX_PER_DAY = 40
+VIP_POSTS_PER_CYCLE = 5; FREE_POSTS_PER_CYCLE = 10; FREE_MAX_PER_DAY = 12; VIP_MAX_PER_DAY = 5   # daily ceilings: VIP up to 5 trades, FREE up to 12 posts
 CYCLE_AUTOPOST=900; CYCLE_SHORT_FREE=14400; CYCLE_MARKET_SUMMARY=16200
 CYCLE_PREDICT=14400; CYCLE_ALPHA_SUMMARY=14400; CYCLE_BOTTOMS_AUTO=21600
 CYCLE_GOLDEN=18000; CYCLE_PROMO=604800; CROSS_CHECK_INTERVAL=3600
@@ -3740,6 +3740,7 @@ def pick_short_opportunities(n=5):
     return rows[:n]
 
 _free_day={"d":"","n":0}
+_vip_day={"d":"","n":0}
 
 
 def _can_post(r):
@@ -3775,13 +3776,15 @@ async def run_autopost(bot):
            and r["sym"] not in WEAK_COINS and r["sym"] not in EXCLUDE_TICKERS]
     today=dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
     if _free_day["d"]!=today: _free_day.update(d=today,n=0)
+    if _vip_day["d"]!=today: _vip_day.update(d=today,n=0)
     if len(active_signals())>=MAX_OPEN:
         log.warning(f"MAX_OPEN {len(active_signals())}/{MAX_OPEN}"); return dict(vip=0,free=0,total=0)
     order=sorted(cands,key=lambda r:(-{"A+":3,"A":2,"B":1,"C":0}.get(r["grade"],0),-r.get("score",0),-r["rank"]))
     vip_n=free_n=posted=0
     for r in order:
         tier=route_tier(r)
-        if tier in ("vip","both") and vip_n>=VIP_POSTS_PER_CYCLE: continue
+        if tier in ("vip","both") and (vip_n>=VIP_POSTS_PER_CYCLE or _vip_day["n"]>=VIP_MAX_PER_DAY):
+            if tier=="vip": continue
         if tier in ("free","both") and (free_n>=FREE_POSTS_PER_CYCLE or _free_day["n"]>=FREE_MAX_PER_DAY):
             if tier=="free": continue
         if not _can_post(r): continue
@@ -3789,7 +3792,7 @@ async def run_autopost(bot):
         except Exception: continue
         if ok:
             posted+=1
-            if tier in ("vip","both"): vip_n+=1
+            if tier in ("vip","both"): vip_n+=1; _vip_day["n"]+=1
             if tier in ("free","both"): free_n+=1; _free_day["n"]+=1
             await asyncio.sleep(1.0)
     log.info(f"run_autopost: VIP={vip_n}, FREE={free_n}")
