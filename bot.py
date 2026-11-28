@@ -256,7 +256,7 @@ SCALP_BE_R=0.05
 FUNDING_8H=0.0001                                                # funding estimate charged per 8h held (live + /bt)
 ALLOW_C_POSTS=_e("ALLOW_C_POSTS","1")=="1"                      # grade C = radar only (no confirmed 15M trigger): never published unless explicitly enabled
 FREE_TP_COUNT=2; VIP_TP_COUNT=4                                  # FREE sees 3 targets, VIP sees 4
-VIP_B_PER_DAY=_int("VIP_B_PER_DAY",3); VIP_B_MIN_SCORE=_int("VIP_B_MIN_SCORE",7)   # best B setups are ALSO sent to VIP (4 targets)
+VIP_B_PER_DAY=_int("VIP_B_PER_DAY",0); VIP_B_MIN_SCORE=_int("VIP_B_MIN_SCORE",7)   # best B setups are ALSO sent to VIP (4 targets)
 VIP_RESULTS_IN_FREE=_e("VIP_RESULTS_IN_FREE","1")=="1"         # mirror VIP results (wins AND losses) into FREE as teasers
 VIP_CHART_MODE=_e("VIP_CHART_MODE","pattern").lower()           # pattern = chart only for A trades / when a pattern is detected
 RYMA_AUTOPOST=_e("RYMA_AUTOPOST","0" if TRENDSPIDER_ENABLED else "1")=="1"   # own scanner: off when TrendSpider is the trigger
@@ -1365,6 +1365,35 @@ def build_hype_radar_text(results):
     lines.append(f"📈 إجمالي: {len(results)} | 🌐 Web3: {web3_count}")
     return "\n".join(lines)
 _top_cache=[0,[]]
+TREND_SKIP={"USDG","USD1","RLUSD","USDS","USDD","FRAX","GUSD","LUSD","SUSD","USDX","EURC","XAUT","PAXG","WBTC","WETH","STETH","WSTETH","WBETH","CBBTC","BTCB","USDT0","USDY","BUIDL","FDUSD","USDE","PYUSD","TUSD","USDC","DAI","BUSD","USDP","USDT","EUR","AEUR"}
+_UNIV_CACHE=[0.0,[]]
+def trend_universe(n=200):
+    """Liquid coins for the daily-trend scan and /bt TOPn: Binance futures if reachable + spot USDT tickers of every fast exchange, merged by
+    base symbol (max 24h quote volume). Stable / wrapped / gold tokens and leveraged tokens are dropped; majors are KEPT (they trade well in this plan)."""
+    if time.time()-_UNIV_CACHE[0]<1800 and len(_UNIV_CACHE[1])>=min(n,30): return _UNIV_CACHE[1][:n]
+    vol={}
+    def add(base,qv):
+        base=str(base).upper()
+        if not re.fullmatch(r"[A-Z0-9]{2,12}",base) or base in TREND_SKIP or base in EXCLUDE_TICKERS or re.search(r"(\d+[LS]|BULL|BEAR)$",base): return
+        try: vol[base]=max(vol.get(base,0.0),float(qv or 0))
+        except Exception: pass
+    try:
+        for x in (binance_futures_all_tickers() or []): add(x["symbol"],x["volume"])
+    except Exception as _ex: log.debug("universe binance: %s",_ex)
+    for name in FAST_EXCHANGES:
+        if name=="binance" or _down.get(name,0)>time.time(): continue
+        try:
+            ex=get_ex(name)
+            with _ex_lock[name]: tk=ex.fetch_tickers()
+            for s_,t_ in tk.items():
+                if s_.endswith("/USDT") and ":" not in s_: add(s_.split("/")[0],t_.get("quoteVolume") or 0)
+        except Exception as _ex: log.debug("universe %s: %s",name,_ex)
+    out=[b for _,b in sorted(((v,b) for b,v in vol.items() if v>=1e6),reverse=True)]
+    if len(out)<30: out=list(dict.fromkeys(out+[c for c in COINS if c not in TREND_SKIP]))
+    _UNIV_CACHE[0],_UNIV_CACHE[1]=time.time(),out
+    log.info("trend_universe: %d coins",len(out))
+    return out[:n]
+
 def top_symbols(n=60,binance_only=False):
     if not binance_only and time.time()-_top_cache[0]<1800 and _top_cache[1]: return _top_cache[1][:n]
     try:
@@ -1920,6 +1949,7 @@ def trend_decision(sym,d1,price=None,params=None,gate_state=None):
     """DAILY long-only trend decision AS-OF the last closed daily bar: BTC>SMA200 gate AND close > highest high of the last 20 days.
     Stop = ratcheting mid-point of the broadest channel (20/40/80d) the close breaks; exit on a daily close below it."""
     prm=params or sys_params()
+    if str(sym).upper() in TREND_SKIP: raise NoData(f"{sym}: stable / wrapped / gold asset — not traded")
     if d1 is None or len(d1)<TREND_MIN_BARS: raise NoData(f"{sym}: شموع يومية غير كافية ({0 if d1 is None else len(d1)}/{TREND_MIN_BARS})")
     d=d1.reset_index(drop=True); H,M=trend_arrays(d); i=len(d)-1
     c=float(d["close"].iloc[-1]); gs=gate_state or trend_btc_state(); gate=bool(gs["gate"])
@@ -3777,7 +3807,7 @@ def _grade_ok(g): return g in ("A+","A","B") or (g=="C" and ALLOW_C_POSTS)
 
 async def run_autopost(bot):
     log.info("run_autopost: بدء المسح")
-    syms=await asyncio.to_thread(top_symbols,600)
+    syms=await asyncio.to_thread(trend_universe,500)
     results=await asyncio.to_thread(scan_sync,syms[:500])
     # own scanner: only CONFIRMED SYS opportunities (all 4 conditions on the closed 4H bar); tiering decided by route_tier()
     cands=[r for r in results if (r.get("opportunity") or (ALLOW_C_POSTS and _sys_forming(r))) and _grade_ok(r["grade"])
@@ -4497,6 +4527,7 @@ def sys_replay_ladder(sym,d1,raw1,gate_map,params=None):
     return trades,data_start,data_end
 
 def backtest_symbol(sym,years=2.0,params=None):
+    if str(sym).upper() in TREND_SKIP: raise NoData(f"{sym}: stable / wrapped / gold asset — skipped")
     if (params or sys_params()).get("mode")=="ladder":
         raw,source=_trend_frames(sym,years)
         b1=int(min(max(float(years),0.1),4.0)*365*24)+TREND_WARM*24
@@ -5516,7 +5547,7 @@ async def cmd_bt(update,ctx):
     if arg in ("ALL",""): syms,label=list(COINS),"ALL"
     elif arg=="TOP" or (arg.startswith("TOP") and (arg[3:]=="" or arg[3:].isdigit())):
         k=int(arg[3:]) if arg[3:].isdigit() else 50; k=max(5,min(k,500))     # /bt TOP200 , /bt TOP500 ...
-        syms,label=await asyncio.to_thread(top_symbols,k),f"TOP{k}"
+        syms,label=await asyncio.to_thread(trend_universe,k),f"TOP{k}"
     else: syms,label=[clean_symbol(arg)],clean_symbol(arg)
     await _run_bt(update,ctx,syms,label,years)
 
