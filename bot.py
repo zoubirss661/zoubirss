@@ -1235,8 +1235,7 @@ def _ai_radar_result(sym, kind="opportunity"):
 def _sys_near(res,min_met=3):
     """'Almost a signal': 4H systems -> >=3/4 conditions; daily trend -> BTC gate open and price within 5% under the 20-day high."""
     f=res.get("factor_scores") or {}
-    if f.get("trend"):
-        d=f.get("dist_h20"); return bool(f.get("gate")) and d is not None and 0<d<=5.0
+    if f.get("trend"): return bool(f.get("setup_ok"))
     return int(f.get("conds_met",0))>=min_met
 
 def _sys_forming(res,min_met=3):
@@ -1884,6 +1883,17 @@ def trend_arrays(d):
     M={n:((h.rolling(n).max()+l.rolling(n).min())/2).to_numpy() for n in TREND_NS}
     return H,M
 
+def trend_setup(gate,brk,dfrac,rv,ema_up):
+    """ONE rule for live and /bt. A = confirmed breakout (BTC>SMA200 AND close>20d high). B = early setup: gate open, 0-5% under the
+    20d high, daily volume >= 1.5x. C = trend setup: gate open, 0-8% under the 20d high, close above daily EMA50.
+    On your 17 coins since 2022 (same trailing-stop exit, after costs): A PF 3.6 | B PF 2.6 (143 trades) | C PF 2.4 (324 trades)."""
+    if not gate: return None
+    if brk: return "A"
+    if dfrac is None: return None
+    if 0<dfrac<=0.05 and rv is not None and rv>=1.5: return "B"
+    if 0<dfrac<=0.08 and ema_up: return "C"
+    return None
+
 def trend_pick(c,H,i):
     br=[n for n in TREND_NS if np.isfinite(H[n][i]) and c>H[n][i]]
     return max(br) if br else TREND_NS[0]
@@ -1925,7 +1935,17 @@ def trend_decision(sym,d1,price=None,params=None,gate_state=None):
     vol_conf=bool(sig and rv1d is not None and rv1d>2.5)
     if vol_conf: reasons.append(f"🔥 اختراق مؤكَّد بحجم ×{rv1d:.1f} من المتوسط (في أبحاثك: أقوى فئة، لكنها تعتمد على السوق الصاعد وتتركز في عملات قليلة)")
     warnings=[]
-    if not sig:
+    try: ema_up=bool(c>float(d["close"].astype(float).ewm(span=50,adjust=False).mean().iloc[-1]))
+    except Exception: ema_up=False
+    tier=trend_setup(gate,brk,(h20/c-1) if np.isfinite(h20) and c>0 else None,rv1d,ema_up)
+    early=(tier=="B"); setupc=(tier=="C")
+    if setupc:
+        reasons.append(f"📈 إعداد اتجاه (درجة C): السعر فوق EMA50 اليومي وعلى بعد {dist:.1f}% تحت أعلى 20 يوماً")
+        warnings.append("درجة C: إعداد قبل الاختراق وبدون حجم مؤكَّد؛ في أبحاثك على 17 عملة (2022–2026): 324 صفقة، PF 2.4، نسبة ربح 33% فقط (خسائر صغيرة متكررة وأرباح كبيرة قليلة). مخاطرة أعلى — استخدم نصف حجمك المعتاد والتزم بالوقف")
+    if early:
+        reasons.append(f"⚡ إعداد مبكر: حجم ×{rv1d:.1f} والسعر على بعد {dist:.1f}% تحت أعلى 20 يوماً (لم يُغلق فوقه بعد)")
+        warnings.append("إعداد مبكر (درجة B): قبل تأكيد الاختراق؛ في أبحاثك على 17 عملة (2022–2026): 143 صفقة، PF 2.6، نسبة ربح 38%، والأرباح من صفقات كبيرة قليلة — الوقف أقرب من الدرجة A فاحترم الحجم")
+    elif not sig and not setupc:
         if not gate: warnings.append("فلتر السوق مغلق: BTC تحت متوسط 200 يوم؛ النظام لا يشتري في هذه الحالة (قراءة مراقبة فقط — درجة C)")
         else: warnings.append("لا اختراق بعد (درجة C): الإغلاق اليومي لم يتجاوز أعلى 20 يوماً"+(f"؛ المسافة {dist:+.2f}%" if dist is not None else ""))
     if sig and abs(price-c)>0.03*c: warnings.append("السعر الحالي ابتعد أكثر من 3% عن إغلاق الإشارة؛ راجع الدخول")
@@ -1933,8 +1953,8 @@ def trend_decision(sym,d1,price=None,params=None,gate_state=None):
     warnings.append(f"مخاطرة رأس المال عند الوقف ≈ {lv['cap_risk_pct']}% (هامش {lv['margin_pct']:g}% × {lv['lev']}x × وقف {lv['stop_pct']}%)")
     if prm.get("mode")=="ladder": warnings.append("الدخول من إشارة اتجاه يومي؛ التنفيذ بوقف 3% وأهداف 2/4/8/12% (بعد الهدف 1 يُنقل الوقف للدخول). الصفقة التي تنتهي بالوقف بعد تحقق الهدف 1 قد تكون تعادلاً أو ربحاً صغيراً — النتيجة النهائية تُعلن دائماً")
     else: warnings.append("نظام اتجاهي: نسبة الربح التاريخية ≈ 40% فقط، والأرباح تأتي من صفقات كبيرة قليلة؛ الخسائر الصغيرة المتكررة جزء طبيعي منه")
-    return {"side":1,"grade":"A" if sig else "C","score":int(round(10*nmet/2.0))+(1 if vol_conf else 0),"opportunity":sig,"reasons":reasons,"warnings":warnings,
-            "factors":{"system":TREND_NAME,"conds_met":nmet,"conds_total":2,"trend":True,"gate":gate,"dist_h20":dist,"nn":nn,"rvol_1d":(round(rv1d,2) if rv1d is not None else None),"vol_confirmed":vol_conf,
+    return {"side":1,"grade":"A" if sig else ("B" if early else "C"),"score":(8 if early else 6 if setupc else int(round(10*nmet/2.0))+(1 if vol_conf else 0)),"opportunity":sig,"reasons":reasons,"warnings":warnings,
+            "factors":{"system":TREND_NAME,"conds_met":nmet,"conds_total":2,"trend":True,"gate":gate,"dist_h20":dist,"nn":nn,"rvol_1d":(round(rv1d,2) if rv1d is not None else None),"vol_confirmed":vol_conf,"setup_ok":tier is not None,"tier":tier,
                        "atr_rank":None,"rvol_4h":None,"long_met":nmet,"short_met":0},
             "conds":{1:[(n,bool(v)) for n,v in conds],-1:[]},"atr":atr,"lv":lv,"forced":not sig,"strategy":f"Ryma {TREND_NAME}",
             "bar_t":int(d["t"].iloc[-1]),"signal_close":c,"confidence":None,"confidence_type":"not_calibrated",
@@ -3492,7 +3512,7 @@ def can_track(res):
 def track_signal(res,shadow=False):
     sz=RISK_SIZE.get(res["grade"],0.02)
     tf=res.get("exec_tf") or res["tf"]          # SYS trades are managed on their own bars (4H, or 1D for the trend plan)
-    if (res.get("factor_scores") or {}).get("trend") and not res.get("opportunity"): shadow=True    # grade-C watch reads are tracked as shadow only
+    if (res.get("factor_scores") or {}).get("trend") and not (res.get("factor_scores") or {}).get("setup_ok"): shadow=True    # grade-C watch reads are tracked as shadow only
     p=new_trade(res["sym"],tf,res["side"],res["lv"],res["bar_t"],res["grade"],"RADAR" if shadow else res["setup"],
                 size_pct=sz,shadow=shadow)
     p["source"]=normalize_futures_source(res.get("source","binance_fut"))
@@ -3727,7 +3747,7 @@ def _can_post(r):
     if key in store.data["posted"]: return False
     if recently_posted(r["sym"],6) or in_cooldown(r["sym"]): return False
     act=active_signals()
-    if len(act)>=MAX_OPEN or len(act)>=SYS_MAX_CONCURRENT: return False   # 10% margin each: cap concurrent trades
+    if len(act)>=MAX_OPEN: return False        # the channel is not a portfolio: subscribers size their own; /bt portfolio uses SYS_MAX_CONCURRENT
     return not any(p["coin"]==r["sym"] for p in act)
 
 def _mark_posted(r):
@@ -3748,8 +3768,8 @@ def _grade_ok(g): return g in ("A+","A","B") or (g=="C" and ALLOW_C_POSTS)
 
 async def run_autopost(bot):
     log.info("run_autopost: بدء المسح")
-    syms=await asyncio.to_thread(top_symbols,60)
-    results=await asyncio.to_thread(scan_sync,syms[:40])
+    syms=await asyncio.to_thread(top_symbols,260)
+    results=await asyncio.to_thread(scan_sync,syms[:200])
     # own scanner: only CONFIRMED SYS opportunities (all 4 conditions on the closed 4H bar); tiering decided by route_tier()
     cands=[r for r in results if (r.get("opportunity") or (ALLOW_C_POSTS and _sys_forming(r))) and _grade_ok(r["grade"])
            and r["sym"] not in WEAK_COINS and r["sym"] not in EXCLUDE_TICKERS]
@@ -4395,7 +4415,7 @@ def _trend_gate_map(years):
     gm={int(t)//TF_MS["1d"]:bool(v) for t,v in zip(b["t"].to_numpy("int64"),g)}
     _TREND_BT_CACHE[key]=(time.time(),gm); return gm
 
-def sys_replay_trend(sym,d1,gate_map,params=None,parity=False):
+def sys_replay_trend(sym,d1,gate_map,params=None,parity=False,tiers=("A","B","C")):
     """Replay of the LIVE daily trend plan: signal on the closed daily bar i (BTC gate AND close > 20d high); entry at the open of bar
     i+1 (+slippage); stop/levels = sys_levels (same as live); management = trade_step -> _trend_step (same as live).
     parity=True enters at close[i] with no slippage, reproducing the research replay (trend2.py). One position per symbol."""
@@ -4405,6 +4425,7 @@ def sys_replay_trend(sym,d1,gate_map,params=None,parity=False):
     H,M=trend_arrays(d); a=trend_atr(d)
     t=d["t"].to_numpy("int64"); o=d["open"].to_numpy(float); h=d["high"].to_numpy(float)
     l=d["low"].to_numpy(float); c=d["close"].to_numpy(float)
+    vol=d["volume"].astype(float); rvol=(vol/vol.rolling(20).mean().shift(1)).to_numpy(); ema50=d["close"].astype(float).ewm(span=50,adjust=False).mean().to_numpy()
     step=TF_MS["1d"]; first=TREND_WARM
     data_start,data_end=int(t[first]),int(t[-1])+step
     trades=[]; p=None; ent_i=0
@@ -4421,10 +4442,12 @@ def sys_replay_trend(sym,d1,gate_map,params=None,parity=False):
             if p["state"]=="closed": _record(p,i); p=None
             continue
         if i+1>=n or not np.isfinite(H[20][i]): continue
-        if gate_map.get(int(t[i])//step,False) and c[i]>H[20][i]:
-            nn=trend_pick(c[i],H,i); fill=float(c[i]) if parity else float(o[i+1])*(1+REAL_SLIP)
+        g_=gate_map.get(int(t[i])//step,False); brk_=bool(c[i]>H[20][i])
+        tier=trend_setup(g_,brk_,(H[20][i]/c[i]-1),(float(rvol[i]) if np.isfinite(rvol[i]) else None),bool(c[i]>ema50[i]))
+        if tier in tiers:
+            nn=trend_pick(c[i],H,i) if tier=="A" else 20; fill=float(c[i]) if parity else float(o[i+1])*(1+REAL_SLIP)
             lv=sys_levels(fill,1,float(a[i]) if np.isfinite(a[i]) and a[i]>0 else fill*0.04,prm,stop_px=float(M[nn][i]),nn=nn)
-            p=new_trade(sym,"1d",1,lv,int(t[i]),"A",TREND_NAME); p["max_bars"]=10**6; ent_i=i+1
+            p=new_trade(sym,"1d",1,lv,int(t[i]),tier,TREND_NAME); p["max_bars"]=10**6; ent_i=i+1
     return trades,data_start,data_end   # a trade still open at the end of data is not counted
 
 def sys_replay_ladder(sym,d1,raw1,gate_map,params=None):
@@ -4554,7 +4577,7 @@ def bt_report(per,tmin,tmax,label,errors=None,params=None):
         lines[2]="🧠 المُختبَر = نفس كود النظام الحي: إشارة اتجاه يومي LONG (BTC فوق SMA200 + إغلاق فوق أعلى 20 يوماً) بتنفيذ سلّم الأهداف (T_ladder)."
         lines[3]=f"🕯️ الدخول عند افتتاح أول شمعة 1H بعد إغلاق الشمعة اليومية، وقف {LADDER_STOP*100:g}%، أهداف {'/'.join(f'{x*100:g}' for x in LADDER_TPS)}% بنسب 40/30/20/10، نقل الوقف للدخول بعد الهدف 1، أقصى مدة {prm['cap_h']} ساعة."
     if prm.get("mode")=="trend":
-        lines[2]="🧠 المُختبَر = نفس كود النظام الحي: اتجاه يومي LONG فقط (T_trend1d): فلتر BTC فوق SMA200 + إغلاق فوق أعلى 20 يوماً (قناة 20/40/80 المتكيفة)."
+        lines[2]="🧠 المُختبَر = نفس كود النظام الحي (T_trend1d، LONG فقط، فلتر BTC فوق SMA200): A اختراق أعلى 20 يوماً (قناة 20/40/80)، B إعداد مبكر قبل الاختراق بحجم ≥1.5×، C إعداد اتجاه تحت الاختراق بـ0–8% وفوق EMA50."
         lines[3]="🕯️ الدخول عند افتتاح الشمعة اليومية التالية، الوقف = منتصف القناة (يرتفع ولا ينزل)، الخروج عند إغلاق يومي تحت الوقف، بلا هدف ثابت ولا حد زمني."
         lines[4]=f"⚙️ الوضع: trend | رافعة: {prm['lev']}x (سقف {SYS_LEV_MAX}x، وتنخفض تلقائياً إن كان الوقف واسعاً) | هامش {SYS_MARGIN_PCT*100:g}% من رأس المال | حد أقصى {SYS_MAX_CONCURRENT} صفقات متزامنة في المحفظة"
     if str(label).upper().startswith("TOP"):
@@ -4579,7 +4602,7 @@ def bt_report(per,tmin,tmax,label,errors=None,params=None):
             for lbl,rows in (("كل الفترة",[x for x in allt if int(x['side'])==side]),("TEST",[x for x in te if int(x['side'])==side])):
                 if rows:
                     m=metrics(rows); lines.append(f"{name} [{lbl}]: n={m['n']} · WR {m['wr']}% · PF {m['pf']} · {m['total']:+}R · متوسط {m['avg']:+}R")
-        for g,gn in (("A","درجة A"),("B","درجة B (عملات ضعيفة تاريخياً)")):
+        for g,gn in ((("A","درجة A: اختراق مؤكَّد"),("B","درجة B: إعداد مبكر (حجم)"),("C","درجة C: إعداد اتجاه")) if prm.get("mode")=="trend" else (("A","درجة A"),("B","درجة B (عملات ضعيفة تاريخياً)"))):
             sub=[x for x in allt if x.get("grade")==g]
             if sub:
                 m=metrics(sub); lines.append(f"{gn}: n={m['n']} · PF {m['pf']} · {m['total']:+}R")
