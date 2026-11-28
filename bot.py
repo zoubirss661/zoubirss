@@ -4504,7 +4504,7 @@ def backtest_many(symbols,years=2.0,max_workers=1,params=None):
             tmin=a if tmin is None else min(tmin,a); tmax=b if tmax is None else max(tmax,b)
     return per,tmin,tmax,errors
 
-SYS_MAX_CONCURRENT=3     # at most 3 positions x 10% margin = 30% of capital in use (trend entries cluster when BTC turns up)
+SYS_MAX_CONCURRENT=8     # at most 8 positions x 10% margin = 80% of capital (on your data: 3 slots +16%, 5 slots +99%, 8 slots +177% in 2y, because trend entries cluster when BTC turns up)
 
 def sys_portfolio(trades,max_open=SYS_MAX_CONCURRENT,start=1.0):
     """Capital-level simulation with YOUR sizing: every trade uses 10% of CURRENT equity as margin at its own leverage
@@ -4595,6 +4595,11 @@ def bt_report(per,tmin,tmax,label,errors=None,params=None):
             if pf["taken"]:
                 lines.append(f"💼 محفظة بهامش {SYS_MARGIN_PCT*100:g}% ورافعة النظام [{lbl}]: {pf['taken']} صفقة (تخطّي {pf['skipped']} لامتلاء {SYS_MAX_CONCURRENT} مراكز) → "
                              f"{pf['ret_pct']:+}% | أقصى تراجع {pf['max_dd_pct']}% | أسوأ صفقة {pf['worst_trade_pct']}% من رأس المال | تصفيات {pf['liquidations']}")
+        if prm.get("mode") in ("trend","ladder") and allt:
+            Rs=sorted((float(x["R"]) for x in allt),reverse=True); tot=sum(Rs)
+            months=len({dt.datetime.fromtimestamp(x["t"]/1000,dt.timezone.utc).strftime("%Y-%m") for x in allt})
+            span=max(1,round((tmax-tmin)/(30.4*86400000))) if tmin and tmax else 0
+            lines += ["",f"⚠️ تركّز: أكبر صفقة = {100*Rs[0]/tot:.0f}% من إجمالي R ({Rs[0]:+.1f}R)، ووسيط الصفقة {float(np.median(Rs)):+.2f}R؛ الصفقات تأتي في أشهر محددة ({months} شهراً فيها صفقات من أصل {span}) لأن فلتر BTC يغلق في السوق الهابط."]
         lines += ["",f"الحكم: {bt_verdict(mt,me)}",
                   "ℹ️ الأرقام تاريخية بتكلفة تقديرية وبلا تمويل فعلي ولا تضمن المستقبل. نتائج أبحاثك كانت بمخاطرة 1%؛ هنا هامش 10% × رافعة فالتذبذب والتراجع أكبر بكثير."]
     if errors:
