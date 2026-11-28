@@ -1388,6 +1388,16 @@ def trend_universe(n=200):
             for s_,t_ in tk.items():
                 if s_.endswith("/USDT") and ":" not in s_: add(s_.split("/")[0],t_.get("quoteVolume") or 0)
         except Exception as _ex: log.debug("universe %s: %s",name,_ex)
+    swaps=set()
+    for name in ("okx","kucoin","mexc","bybit","gateio","bitget"):
+        if _down.get(name,0)>time.time(): continue
+        try:
+            ex=get_ex(name)
+            with _ex_lock[name]: mk=ex.load_markets()
+            for m in mk.values():
+                if m.get("swap") and m.get("linear") and str(m.get("quote","")).upper()=="USDT" and m.get("active",True) is not False: swaps.add(str(m.get("base","")).upper())
+        except Exception as _ex: log.debug("swap markets %s: %s",name,_ex)
+    if len(swaps)>=50: vol={b:v for b,v in vol.items() if b in swaps}        # drop spot-only junk (tokenised stocks / ETFs like RGOOG, RSOXL)
     out=[b for _,b in sorted(((v,b) for b,v in vol.items() if v>=1e6),reverse=True)]
     if len(out)<30: out=list(dict.fromkeys(out+[c for c in COINS if c not in TREND_SKIP]))
     _UNIV_CACHE[0],_UNIV_CACHE[1]=time.time(),out
@@ -4555,13 +4565,19 @@ def backtest_many(symbols,years=2.0,max_workers=1,params=None):
     symbols=list(dict.fromkeys(s.strip().upper() for s in (symbols or []) if isinstance(s,str) and s.strip()))
     if not symbols: return per,tmin,tmax,errors
     def _one(sym):
-        try:
-            trs,a,b=backtest_symbol(sym,years,params)
-            return sym,(trs,int(a),int(b)),None
-        except Exception as ex:
-            log.warning("backtest_symbol failed for %s: %s",sym,str(ex)[:160])
-            return sym,None,f"{type(ex).__name__}: {ex}"
-    workers=max(1,min(int(max_workers or 1),2,len(symbols)))
+        last=None
+        for attempt in range(4):                       # exchanges answer RateLimitExceeded under a long scan: wait and retry
+            try:
+                trs,a,b=backtest_symbol(sym,years,params)
+                if len(symbols)>20: time.sleep(0.4)
+                return sym,(trs,int(a),int(b)),None
+            except Exception as ex:
+                last=ex
+                if "ratelimit" in (type(ex).__name__+str(ex)).lower().replace(" ","") and attempt<3: time.sleep(3*(attempt+1)); continue
+                break
+        log.warning("backtest_symbol failed for %s: %s",sym,str(last)[:160])
+        return sym,None,f"{type(last).__name__}: {last}"
+    workers=1 if len(symbols)>20 else max(1,min(int(max_workers or 1),2,len(symbols)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for sym,result,error in pool.map(_one,symbols):
             if error: errors[sym]=error; continue
