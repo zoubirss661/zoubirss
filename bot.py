@@ -1799,10 +1799,12 @@ def sys_atr_1h(d1):
     return tr.ewm(alpha=1/14,adjust=False).mean()
 
 def sys_flags(d,prm=None):
-    """Vectorised entry flags (+1 long / -1 short / 0) incl. the volatility filter. Identical rule set live and in /bt."""
+    """Vectorised entry flags (+1 long / -1 short / 0) incl. the volatility filter. Identical rule set live and in /bt.
+    RC8: SHORT is tighter (higher RVOL + deeper under Keltner) to cut the weak PF 1.05 shorts seen in the 2y test."""
     prm=prm or sys_params(); cl=d["close"].astype(float)
     L=(cl>d["s_ema200"])&(cl>d["s_dch20"])&(d["s_rvol"]>SYS_RVOL_MIN)&(d["s_atr_rank"]>=SYS_CFG[1]["vol"])
-    S=(cl<d["s_ema200"])&(d["s_ema50"]<d["s_ema200"])&(cl<d["s_kcdn"])&(d["s_atr_rank"]>=SYS_CFG[-1]["vol"])
+    # Tighter SHORT: require stronger volume and close more clearly under lower Keltner
+    S=(cl<d["s_ema200"])&(d["s_ema50"]<d["s_ema200"])&(cl<d["s_kcdn"])&(d["s_rvol"]>(SYS_RVOL_MIN+0.3))&(d["s_atr_rank"]>=max(SYS_CFG[-1]["vol"],0.55))
     L=L.fillna(False)&bool(prm.get("long",True)); S=S.fillna(False)&bool(prm.get("short",True))
     return np.where(L.to_numpy(),1,np.where(S.to_numpy(),-1,0))
 
@@ -1815,14 +1817,17 @@ def sys_conditions(d,i=-1):
     L=[("السعر فوق EMA200",ok(c>e200)),("اختراق قمة 20 شمعة (Donchian)",ok(c>dch)),
        (f"حجم نسبي > {SYS_RVOL_MIN:g}",ok(rv>SYS_RVOL_MIN)),(f"ترتيب التذبذب ≥ {SYS_CFG[1]['vol']:.2f}",ok(rk>=SYS_CFG[1]["vol"]))]
     S=[("السعر تحت EMA200",ok(c<e200)),("EMA50 تحت EMA200",ok(e50<e200)),
-       ("إغلاق تحت قناة كلتنر السفلية",ok(c<kcd)),(f"ترتيب التذبذب ≥ {SYS_CFG[-1]['vol']:.2f}",ok(rk>=SYS_CFG[-1]["vol"]))]
+       ("إغلاق تحت قناة كلتنر السفلية",ok(c<kcd)),
+       (f"حجم نسبي > {SYS_RVOL_MIN+0.3:g}",ok(rv>(SYS_RVOL_MIN+0.3))),
+       (f"ترتيب التذبذب ≥ {max(SYS_CFG[-1]['vol'],0.55):.2f}",ok(rk>=max(SYS_CFG[-1]["vol"],0.55)))]
     return {1:L,-1:S},dict(close=c,ema200=e200,ema50=e50,dch20=dch,kcdn=kcd,atr_rank=rk,rvol=rv,atr=f("s_atr"))
+
 
 def _sys_clean(p):
     out=dict(SYS_DEFAULTS); out.update(p or {})
     out["lev"]=int(out["lev"]); out["cap_h"]=int(out["cap_h"])
     if not 1<=out["lev"]<=SYS_LEV_MAX: raise ValueError(f"lev must be within 1..{SYS_LEV_MAX}")
-    if out["cap_h"] not in (0,2,4,8,12,24,48,72,240): raise ValueError("cap_h must be 0 (no cap), 2,4,8,12,24,48,72 or 240")
+    if out["cap_h"] not in (0,2,4,8,12,24,48,72,96,240): raise ValueError("cap_h must be 0 (no cap), 2,4,8,12,24,48,72,96 or 240")
     if out["mode"] not in ("scalp","swing","trend","ladder"): raise ValueError("mode must be ladder, trend, swing or scalp")
     out["stop_k"]=float(out["stop_k"]); out["tp_k"]=float(out["tp_k"])
     if not 0.5<=out["stop_k"]<=3.0: raise ValueError("stop_k must be within 0.5..3 (ATR 1H)")
@@ -1881,10 +1886,15 @@ def sys_levels(price,side,atr,params=None,atr_1h=None,stop_px=None,nn=None):
         # Multiples chosen to keep realistic RR while allowing runners (4H ATR)
         risk=cfg["stop"]*atr; trail=cfg["trail"]; stop_atr=cfg["stop"]; exec_tf=SYS_TF
         # Dynamic TP fractions that close part of the position (same spirit as V10_FRACS)
-        SWING_TP_MULT = (1.0, 1.8, 2.8, 4.2)          # in ATR units from entry
-        SWING_FRACS   = (0.35, 0.30, 0.20, 0.15)      # portion closed at each TP
-        tps=[{"px":price+side*atr*m,"pct":round(100*atr*m/price,3),"frac":f,"hit":False,"src":"SWING"}
-             for m,f in zip(SWING_TP_MULT, SWING_FRACS)]
+        # RC8: wider first targets so TP1 is not absurdly close (e.g. BTC 60k → 59k).
+        # Min distance floor = max(1.2×ATR, 0.8% of price) so targets stay meaningful.
+        SWING_TP_MULT = (1.5, 2.5, 4.0, 6.0)          # ATR multiples
+        SWING_FRACS   = (0.30, 0.30, 0.25, 0.15)
+        min_dist = max(1.2*atr, price*0.008)
+        tps=[]
+        for m,f in zip(SWING_TP_MULT, SWING_FRACS):
+            dist = max(atr*m, min_dist * (m/SWING_TP_MULT[0]))
+            tps.append({"px":price+side*dist,"pct":round(100*dist/price,3),"frac":f,"hit":False,"src":"SWING"})
     stop_pct=risk/price; lev=sys_leverage(stop_pct,prm)
     return {"entry":price,"sl":price-side*risk,"risk":risk,"atr":atr,"atr_1h":atr_1h,"stop_pct":round(100*stop_pct,3),
             "system":(TREND_NAME if trend else LADDER_NAME if ladder else cfg["name"]),"nn":nn,"mode":("scalp" if ladder else prm.get("mode","scalp")),"exec_tf":exec_tf,"trail_atr":trail,"stop_atr":round(stop_atr,2),
@@ -2286,20 +2296,39 @@ def trade_step(p,o,h,l,c,atr,mid=None):
     p["mfe"]=max(p["mfe"],s*(fav-fill)/risk); p["mae"]=max(p["mae"],s*(fill-adv)/risk)
     if p.get("mode")=="scalp": return _scalp_step(p,o,h,l,c,ev)
     if p.get("mode")=="trend": return _trend_step(p,o,h,l,c,ev,mid)
+    # RC8 swing Dual Engine: real partial TPs + BE after TP1 + trailing on remainder
     if (s==1 and l<=p["sl"]) or (s==-1 and h>=p["sl"]):
-        kind="TRAIL" if p["trail_on"] else "SL"
-        stop_px=min(o,p["sl"]) if s==1 else max(o,p["sl"])      # a gap through the stop fills at the open
+        kind="TRAIL" if p["trail_on"] else ("BE" if p.get("be") else "SL")
+        stop_px=min(o,p["sl"]) if s==1 else max(o,p["sl"])      # gap through stop fills at the open
         return close_at(p,stop_px,kind,ev)
+    # Take partial profits at each TP (same conservative order as scalp)
+    for j,tp in enumerate(p["tps"]):
+        if tp.get("hit") or float(tp.get("frac") or 0)<=0: continue
+        if not ((s==1 and h>=tp["px"]) or (s==-1 and l<=tp["px"])): break
+        tp["hit"]=True
+        frac=float(tp["frac"])
+        p["realized"]+=frac*s*(tp["px"]-fill)/risk
+        p["exit_w"]=float(p.get("exit_w",0.0))+frac*tp["px"]
+        p["remaining"]-=frac
+        ev.append(dict(kind="TP",j=j+1,px=tp["px"],pct=tp["pct"]))
+    if p["remaining"]<=1e-9: return _finish(p,ev,"TP")
+    # After TP1: move stop to break-even (small offset)
+    if p["tps"] and p["tps"][0].get("hit") and not p.get("be"):
+        be_px=fill+s*BE_OFFSET_R*risk
+        p["sl"]=_tighten(s,p["sl"],be_px); p["be"]=True
+        ev.append(dict(kind="BE_MOVED",px=p["sl"]))
+        if (s==1 and l<=p["sl"]) or (s==-1 and h>=p["sl"]):
+            return close_at(p,float(p["sl"]),"BE",ev)
+    # Trailing stop on the remaining position
     p["ext"]=max(p["ext"],h) if s==1 else min(p["ext"],l)
-    for tp in p["tps"]:
-        if not tp.get("hit") and ((s==1 and h>=tp["px"]) or (s==-1 and l<=tp["px"])): tp["hit"]=True   # info only
     ta=p.get("trail_atr")
     if ta and atr and atr>0:
         new=p["ext"]-s*float(ta)*atr
         if (s==1 and new>p["sl"]) or (s==-1 and new<p["sl"]):
             p["sl"]=new
             if (s==1 and new>p["original_sl"]) or (s==-1 and new<p["original_sl"]): p["trail_on"]=True
-    if p["bars"]>=int(p.get("max_bars") or max_hold_bars(p.get("tf"),p.get("max_hold"))): return close_at(p,c,"TIME",ev)
+    if p["bars"]>=int(p.get("max_bars") or max_hold_bars(p.get("tf"),p.get("max_hold"))):
+        return close_at(p,c,"TIME",ev)
     return ev
 
 
