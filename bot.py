@@ -239,7 +239,7 @@ SYS_MARGIN_PCT=0.10          # every trade uses 10% of capital as margin
 SYS_LEV_MAX=20               # absolute leverage ceiling
 SYS_LIQ_FRAC=0.6             # stop must sit within 60% of the liquidation distance (1/lev)
 SYS_REF_ATR=(1.0,2.0,3.0,4.0)  # informational reference levels in 4H ATR units (swing exits by trailing stop, no fixed target)
-SYS_DEFAULTS=dict(lev=3,cap_h=96,long=True,short=True,mode="dyn",stop_k=1.2,tp_k=1.0,long_engine="vol_break",short_engine="keltner")   # default = daily LONG trend (the only plan that held on your data); swing/scalp stay selectable
+SYS_DEFAULTS=dict(lev=3,cap_h=96,long=True,short=True,mode="dyn",stop_k=1.2,tp_k=1.0,long_engine="vol_break",short_engine="keltner",regime="off")   # default = daily LONG trend (the only plan that held on your data); swing/scalp stay selectable
 # ===== RC8 dynamic exit plan ("dyn"): stop from structure+ATR, 4 real targets, BE after TP1, trailing after TP2, 96h cap =====
 DYN_STOP_ATR=(1.5,2.5)       # initial stop distance clamp in 4H ATR
 DYN_STOP_PCT=(0.020,0.060)   # ...and never tighter than 2.0% nor (unless 1.5 ATR itself is wider) wider than 6.0% of price
@@ -257,7 +257,9 @@ DYN_SNAP_R=0.30              # a target within 0.30R of a swing level is placed 
 DYN_BE_R=0.05                # stop moves to entry+0.05R after TP1
 DYN_TRAIL_ATR=2.5            # after TP2 the remainder trails the extreme by 2.5 ATR (stop only ever tightens)
 DYN_PIV=3; DYN_LOOKBACK=150  # fractal swing pivots (3 bars each side) over the last 150 closed 4H bars
-LONG_ENGINES=("vol_break","keltner","ema_adx"); SHORT_ENGINES=("keltner","adx_obv")
+LONG_ENGINES=("vol_break","keltner","ema_adx","donchian_ens"); SHORT_ENGINES=("keltner","adx_obv","donchian_ens")
+DONCH_LENS=(10,20,40,60,90,120); DONCH_MIN=4       # research engine: fresh signal when >=4 of 6 Donchian(close) channels break at once (ensemble idea, 4H bars)
+REGIMES=("off","btc200")                          # optional market-regime gate: LONG only when BTC>EMA200(4H), SHORT only when BTC<EMA200
 TREND_NS=(20,40,80)          # adaptive Donchian look-backs (days); n* = the largest one the close breaks
 TREND_GATE_N=200             # BTC daily SMA gate: longs only while BTC close > SMA200
 TREND_MIN_BARS=25            # new listings allowed from 25 closed daily bars (20d channel needs 21); under 80 days gets an explicit "new coin" warning
@@ -350,7 +352,7 @@ class Store:
                 self.data["users"] = {k: v for k, v in self.data["users"].items()
                                       if (v.get("last_seen") or 0) > cutoff or k in vip_ids}
             if "history" in keys:
-                self.data["history"] = self.data["history"][-500:]
+                self.data["history"] = self.data["history"][-800:]
             snap = {k: json.dumps(self.data[k], ensure_ascii=False) for k in keys}
             if not self.remote_ok:
                 try:
@@ -1430,7 +1432,7 @@ def top_symbols(n=60,binance_only=False):
     try:
         rows=binance_futures_all_tickers()
         if rows:
-            rows=[(x["volume"],x["symbol"]) for x in rows if x["volume"]>2e6 and x["symbol"] not in EXCLUDE_TICKERS]
+            rows=[(x["volume"],x["symbol"]) for x in rows if x["volume"]>2e6 and x["symbol"] not in EXCLUDE_TICKERS and x["symbol"] not in TREND_SKIP and x["symbol"] not in STABLES]
             rows.sort(reverse=True)
             if rows:
                 _top_cache[0],_top_cache[1]=time.time(),[b for _,b in rows]
@@ -1448,7 +1450,7 @@ def top_symbols(n=60,binance_only=False):
                 for s,t in tk.items():
                     if not s.endswith("/USDT") or ":" in s: continue
                     base=s.split("/")[0]
-                    if base in DAILY_EXCLUDE or base in EXCLUDE_TICKERS: continue
+                    if base in DAILY_EXCLUDE or base in EXCLUDE_TICKERS or base in TREND_SKIP: continue
                     if re.search(r"(UP|DOWN|BULL|BEAR|3L|3S)$",base): continue
                     qv=t.get("quoteVolume") or 0
                     if qv and qv>2e6: rows.append((qv,base))
@@ -1825,12 +1827,26 @@ def sys_add_ind(df):
     d["s_adx_prev"]=d["s_adx"].shift(3)
     obv=(np.sign(c.diff()).fillna(0)*d["volume"].astype(float)).cumsum()
     d["s_obv"]=obv; d["s_obv_ema"]=obv.ewm(span=20,adjust=False).mean()
+    up_n=sum((c>c.rolling(n).max().shift(1)).astype(int) for n in DONCH_LENS)
+    dn_n=sum((c<c.rolling(n).min().shift(1)).astype(int) for n in DONCH_LENS)
+    d["s_dup"]=up_n; d["s_ddn"]=dn_n
     return d
 
 def sys_engine_name(side,prm=None):
     prm=prm or sys_params()
-    if int(side)==1: return {"keltner":"L_keltner35","ema_adx":"L_ema_adx"}.get(prm.get("long_engine"),SYS_CFG[1]["name"])
-    return {"adx_obv":"S_adx35_obv"}.get(prm.get("short_engine"),SYS_CFG[-1]["name"])
+    if int(side)==1: return {"keltner":"L_keltner35","ema_adx":"L_ema_adx","donchian_ens":"L_donchian_ens"}.get(prm.get("long_engine"),SYS_CFG[1]["name"])
+    return {"adx_obv":"S_adx35_obv","donchian_ens":"S_donchian_ens"}.get(prm.get("short_engine"),SYS_CFG[-1]["name"])
+
+_BTC_REG={"t":0.0,"years":0.0,"ser":None}
+def btc_regime_series(years=1.0):
+    """pd.Series(bool) indexed by 4H bar open time: BTC close > EMA200 as-of that CLOSED bar. Cached 10 minutes. Raises when BTC data is missing (callers fail closed)."""
+    years=min(max(float(years),0.3),4.0)
+    if _BTC_REG["ser"] is not None and time.time()-_BTC_REG["t"]<600 and _BTC_REG["years"]>=years-1e-9: return _BTC_REG["ser"]
+    raw,_src,_r1=_sys_frames("BTC",years,need_1h=False)
+    c=raw["close"].astype(float); e=c.ewm(span=200,adjust=False).mean()
+    ser=pd.Series((c>e).to_numpy(),index=raw["t"].to_numpy("int64"))
+    _BTC_REG.update(t=time.time(),years=years,ser=ser); return ser
+
 
 def sys_atr_1h(d1):
     """ATR(14) Wilder-style on a 1H frame (same smoothing as the 4H s_atr). Returns the whole Series."""
@@ -1844,10 +1860,18 @@ def sys_flags(d,prm=None):
     eng=prm.get("long_engine","vol_break"); seng=prm.get("short_engine","keltner")
     if eng=="keltner": L=(cl>d["s_kcup"])
     elif eng=="ema_adx": L=(cl>d["s_ema50"])&(d["s_ema50"]>d["s_ema200"])&(d["s_adx"]>25)&(d["s_adx"]>d["s_adx_prev"])
+    elif eng=="donchian_ens": L=(d["s_dup"]>=DONCH_MIN)&(d["s_dup"].shift(1)<DONCH_MIN)
     else: L=(cl>d["s_ema200"])&(cl>d["s_dch20"])&(d["s_rvol"]>SYS_RVOL_MIN)&(d["s_atr_rank"]>=SYS_CFG[1]["vol"])
     if seng=="adx_obv": S=(d["s_adx"]>35)&(d["s_mdi"]>d["s_pdi"])&(d["s_obv"]<d["s_obv_ema"])
+    elif seng=="donchian_ens": S=(d["s_ddn"]>=DONCH_MIN)&(d["s_ddn"].shift(1)<DONCH_MIN)
     else: S=(cl<d["s_ema200"])&(d["s_ema50"]<d["s_ema200"])&(cl<d["s_kcdn"])&(d["s_atr_rank"]>=SYS_CFG[-1]["vol"])
     L=L.fillna(False)&bool(prm.get("long",True)); S=S.fillna(False)&bool(prm.get("short",True))
+    if prm.get("regime","off")=="btc200":
+        span=(float(d["t"].iloc[-1])-float(d["t"].iloc[0]))/(365*86400000.0)+0.25
+        ser=btc_regime_series(span)                       # raises NoData-like errors upward: no regime data = no signal (fail closed)
+        bull=ser.reindex(d["t"].to_numpy("int64"),method="ffill")
+        known=bull.notna().to_numpy(); bv=bull.fillna(False).astype(bool).to_numpy()
+        L=L&pd.Series(known&bv,index=L.index); S=S&pd.Series(known&~bv,index=S.index)
     both=L&S                                   # dual-engine guard: a bar that satisfies BOTH engines is contradictory -> no signal
     L=L&~both; S=S&~both
     return np.where(L.to_numpy(),1,np.where(S.to_numpy(),-1,0))
@@ -1868,6 +1892,10 @@ def sys_conditions(d,i=-1,prm=None):
         L=[("إغلاق فوق قناة كلتنر العليا (EMA35 + 2×ATR17)",ok(c>f("s_kcup"))),("السعر فوق EMA35",ok(c>f("s_ema35")))]
     elif eng=="ema_adx":
         L=[("EMA50 فوق EMA200",ok(e50>e200)),("السعر فوق EMA50",ok(c>e50)),("ADX > 25",ok(f("s_adx")>25)),("ADX صاعد",ok(f("s_adx")>f("s_adx_prev")))]
+    if eng=="donchian_ens":
+        L=[(f"اختراق ≥{DONCH_MIN} من {len(DONCH_LENS)} قنوات Donchian معاً",ok(f("s_dup")>=DONCH_MIN)),("السعر فوق EMA50",ok(c>e50))]
+    if seng=="donchian_ens":
+        S=[(f"كسر ≥{DONCH_MIN} من {len(DONCH_LENS)} قنوات Donchian معاً",ok(f("s_ddn")>=DONCH_MIN)),("السعر تحت EMA50",ok(c<e50))]
     if seng=="adx_obv":
         S=[("ADX > 35",ok(f("s_adx")>35)),("-DI فوق +DI",ok(f("s_mdi")>f("s_pdi"))),("OBV تحت متوسطه",ok(f("s_obv")<f("s_obv_ema")))]
     return {1:L,-1:S},dict(close=c,ema200=e200,ema50=e50,dch20=dch,kcdn=kcd,atr_rank=rk,rvol=rv,atr=f("s_atr"))
@@ -1878,6 +1906,8 @@ def _sys_clean(p):
     if not 1<=out["lev"]<=SYS_LEV_MAX: raise ValueError(f"lev must be within 1..{SYS_LEV_MAX}")
     if out["cap_h"] not in (0,2,4,8,12,24,48,72,96,240): raise ValueError("cap_h must be 2,4,8,12,24,48,72 or 96 (0/240 are coerced to 96)")
     if out["mode"] not in ("scalp","swing","trend","ladder","dyn"): raise ValueError("mode must be dyn, swing, scalp, ladder or trend")
+    out["regime"]=str(out.get("regime","off")).lower()
+    if out["regime"] not in REGIMES: raise ValueError("regime must be off or btc200")
     out["long_engine"]=str(out.get("long_engine","vol_break")).lower(); out["short_engine"]=str(out.get("short_engine","keltner")).lower()
     if out["long_engine"] not in LONG_ENGINES: raise ValueError("long_engine must be one of "+"/".join(LONG_ENGINES))
     if out["short_engine"] not in SHORT_ENGINES: raise ValueError("short_engine must be one of "+"/".join(SHORT_ENGINES))
@@ -2606,7 +2636,9 @@ def _archive(p):
             source=p.get("source","binance_fut"),R=p["R"],result=p["result"],opened=p["opened"],closed=p["closed"],
             bars=p["bars"],tps=sum(1 for t in p["tps"] if t["hit"]),
             mfe=round(p["mfe"],2),mae=round(p["mae"],2),fill=p.get("fill"),sl=p.get("sl"),
-            tps_list=[dict(t) for t in p["tps"]],realized=p.get("realized",0.0),shadow=_is_shadow(p),tier=p.get("tier","both"),trigger=p.get("trigger","Ryma")))
+            tps_list=[dict(t) for t in p["tps"]],realized=p.get("realized",0.0),shadow=_is_shadow(p),tier=p.get("tier","both"),trigger=p.get("trigger","Ryma"),
+            system=p.get("system"),mode=p.get("mode"),R_nofund=p.get("R_nofund"),risk_pct=round(100*p["risk"]/p["fill"],3) if p.get("fill") else None,
+            lev=p.get("lev"),sl0=p.get("original_sl"),exit_px=p.get("exit_px")))
         del store.data["history"][:-1500]
         cutoff=time.time()*1000-3*DAY*1000
         store.data["signals"]=[q for q in store.data["signals"]
@@ -5872,7 +5904,7 @@ async def cmd_v10set(update,ctx):
     with store.lock:
         store.data.setdefault("settings",{})["sys_params"]=new; store.save("settings")
     _analysis_cache.clear()
-    await update.message.reply_text(f"✅ حُفظت وتعمل فوراً في الإشارات الحية و/bt.\nmode={new['mode']} | stop_k={new['stop_k']:g} | tp_k={new['tp_k']:g} | cap_h={new['cap_h']} | lev={new['lev']} | long={new['long']} | short={new['short']}\nlong_engine={new['long_engine']} | short_engine={new['short_engine']} | حد أقصى {HARD_MAX_HOLD_HOURS}h")
+    await update.message.reply_text(f"✅ حُفظت وتعمل فوراً في الإشارات الحية و/bt.\nmode={new['mode']} | stop_k={new['stop_k']:g} | tp_k={new['tp_k']:g} | cap_h={new['cap_h']} | lev={new['lev']} | long={new['long']} | short={new['short']}\nlong_engine={new['long_engine']} | short_engine={new['short_engine']} | regime={new['regime']} | حد أقصى {HARD_MAX_HOLD_HOURS}h")
 
 @admin_only
 async def cmd_btx(update,ctx):
@@ -5902,6 +5934,48 @@ async def cmd_btx(update,ctx):
         try: await wait.edit_text(f"⚠️ {type(ex).__name__}: {str(ex)[:150]}")
         except Exception: pass
     finally: _BT_BUSY[0]=False
+
+
+def perf_stats(h):
+    R=np.array([float(x.get("R") or 0) for x in h],float)
+    if len(R)==0: return None
+    g,l=R[R>0].sum(),-R[R<=0].sum(); eq=np.r_[0.0,np.cumsum(R)]
+    return dict(n=len(R),wr=round(100*float((R>0).mean()),1),pf=(round(float(g/l),2) if l>0 else 999.0),avg=round(float(R.mean()),3),
+                total=round(float(R.sum()),1),dd=round(float((np.maximum.accumulate(eq)-eq).max()),1))
+
+def build_perf_report(days=30):
+    """LIVE ledger (what the bot really published and tracked, after fees/slippage/funding). The honest answer to 'is it working?'."""
+    since=(time.time()-days*DAY)*1000
+    with store.lock: h=[x for x in store.data.get("history",[]) if (x.get("closed") or 0)>=since and not x.get("shadow") and x.get("setup")!="RADAR"]
+    if not h: return f"📒 لا صفقات مغلقة خلال {days} يوماً."
+    m=perf_stats(h); L=[f"📒 السجل الحي — آخر {days} يوماً (بعد الرسوم والانزلاق والتمويل)",
+        f"صفقات {m['n']} · WR {m['wr']}% · PF {m['pf']} · متوسط {m['avg']:+g}R · مجموع {m['total']:+g}R · DD {m['dd']}R"]
+    if m["n"]<30: L.append(f"⚠️ العينة {m['n']} صفقة فقط (<30): لا تُبنى عليها قرارات.")
+    def grp(title,key,fmt_=str):
+        d={}
+        for x in h: d.setdefault(fmt_(key(x)),[]).append(x)
+        L.append(f"\n{title}")
+        for k,v in sorted(d.items(),key=lambda kv:-len(kv[1])):
+            q=perf_stats(v); L.append(f"• {k}: {q['n']} · WR {q['wr']}% · PF {q['pf']} · {q['avg']:+g}R · Σ{q['total']:+g}R")
+    grp("حسب الاتجاه",lambda x:"LONG" if x.get("side")==1 else "SHORT")
+    grp("حسب المحرك",lambda x:x.get("system") or x.get("setup") or "؟")
+    grp("حسب الدرجة",lambda x:x.get("grade","؟"))
+    grp("حسب القناة",lambda x:x.get("tier","؟"))
+    grp("حسب سبب الخروج",lambda x:x.get("result","؟"))
+    n=len(h); tp=[sum(1 for t in (x.get("tps_list") or []) if t.get("hit")) for x in h]
+    L.append("\nوصول الأهداف: "+" · ".join(f"TP{k}≥ {100*sum(1 for v in tp if v>=k)/n:.0f}%" for k in (1,2,3,4)))
+    hrs=[(x.get("bars") or 0)*4 for x in h]; L.append(f"متوسط مدة الصفقة {np.mean(hrs):.0f}h · أطول {max(hrs)}h")
+    nf=[x for x in h if x.get("R_nofund") is not None]
+    if nf: L.append(f"تكلفة التمويل المقدّرة: −{sum(x['R_nofund']-x['R'] for x in nf):.1f}R (مشمولة في الأرقام أعلاه)")
+    L.append("قارنها بنتائج /btcmp: فرق كبير بين الحي والباكتست = مشكلة في التنفيذ أو الانزلاق، وليس في الإشارة.")
+    return "\n".join(L)
+
+@admin_only
+async def cmd_perf(update,ctx):
+    """/perf [days] — live results ledger by side / engine / grade / channel / exit reason."""
+    try: days=min(max(int(ctx.args[0]),1),365) if ctx.args else 30
+    except (ValueError,IndexError): days=30
+    await update.message.reply_text(build_perf_report(days)[:4000])
 
 
 # ======================= RC8: engine comparison (/btcmp) — same live code, same costs, OOS + regimes =======================
@@ -5959,7 +6033,8 @@ def bt_compare(symbols,years=2.0,modes=("dyn",)):
     for mode in modes:
         for le in LONG_ENGINES: cands.append((f"LONG {le} [{mode}]",dict(mode=mode,long=True,short=False,long_engine=le)))
         for se in SHORT_ENGINES: cands.append((f"SHORT {se} [{mode}]",dict(mode=mode,long=False,short=True,short_engine=se)))
-        cands.append((f"DUAL {base['long_engine']}+{base['short_engine']} [{mode}]",dict(mode=mode,long=True,short=True,long_engine=base["long_engine"],short_engine=base["short_engine"])))
+        cands.append((f"DUAL {base['long_engine']}+{base['short_engine']} [{mode}]",dict(mode=mode,long=True,short=True,long_engine=base["long_engine"],short_engine=base["short_engine"],regime="off")))
+        cands.append((f"DUAL+REGIME(btc200) {base['long_engine']}+{base['short_engine']} [{mode}]",dict(mode=mode,long=True,short=True,long_engine=base["long_engine"],short_engine=base["short_engine"],regime="btc200")))
     for label,ov in cands:
         prm=_sys_clean({**base,**ov}); allt=[]
         for sym,(raw,source,_r1) in frames.items():
@@ -6403,7 +6478,7 @@ ADMIN_CMD_MAP={
     "/cross":cmd_cross,"/predict":cmd_predict,"/whales":cmd_whales,
     "/explosions":cmd_explosions,"/pump":cmd_pump,"/bottom":cmd_bottoms,
     "/shortsradar":cmd_shorts_radar,"/alpha":cmd_alpha,"/scan":cmd_scan,
-    "/short":cmd_short,"/bt":cmd_bt,"/btv10":cmd_bt,"/btx":cmd_btx,"/btopt":cmd_btopt,"/v10set":cmd_v10set,"/v10show":cmd_v10show,"/bt50":cmd_bt50,"/users":cmd_users,
+    "/short":cmd_short,"/bt":cmd_bt,"/btv10":cmd_bt,"/btx":cmd_btx,"/btcmp":cmd_btcmp,"/perf":cmd_perf,"/btopt":cmd_btopt,"/v10set":cmd_v10set,"/v10show":cmd_v10show,"/bt50":cmd_bt50,"/users":cmd_users,
     "/viplist":cmd_viplist,"/stats":cmd_stats,"/history":cmd_history,
     "/dashboard":cmd_dashboard,"/testchannels":cmd_testchannels,"/delist":cmd_delist,
     "/golden":cmd_golden,"/share":cmd_share,
@@ -7290,7 +7365,7 @@ def main():
         ("menu",cmd_menu),("daily",cmd_daily),("cross",cmd_cross),("predict",cmd_predict),
         ("forcepost",cmd_forcepost),("clearsignals",cmd_clearsignals),
         ("smartcleanup",cmd_smartcleanup),("debug",cmd_debug),("health",cmd_health),("regime",cmd_regime),("smartmoney",cmd_smartmoney),("active",cmd_active),
-        ("post",cmd_post),("bt",cmd_bt),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
+        ("post",cmd_post),("bt",cmd_bt),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("perf",cmd_perf),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
         ("scan",cmd_scan),("short",cmd_short),("delist",cmd_delist),("price",cmd_price),
         ("users",cmd_users),("testchannels",cmd_testchannels),("stats",cmd_stats),
         ("history",cmd_history),("dashboard",cmd_dashboard),
