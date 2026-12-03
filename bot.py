@@ -87,7 +87,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8 · Dual Engine (LONG/SHORT 4H) + Dynamic TP1-4/SL (dyn, 96h cap) · 2026-11-29"
+BOT_VERSION = "Ryma Crypto RC8.3 · Dual Engine + Dynamic TP1-4 (2.5-12%) + entry-drift/liquidity gates · 2026-12-03"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -225,6 +225,9 @@ SMART_FILL_TRIGGER=0.8; CLEANUP_EVERY_CYCLES=12
 BE_OFFSET_R=0.05; TRAIL_ATR=2.0; MAX_HOLD_HOURS=96; MAX_HOLD=24   # hard cap: 96 hours (24 x 4H bars)
 HARD_MAX_HOLD_HOURS=96      # no trade may live longer than this (enforced in _sys_clean, new_trade and the tracker)
 ALLOW_TREND_MODE=_e("ALLOW_TREND_MODE","0")=="1"   # daily trend plan has NO time cap (median hold ~14 days): disabled unless explicitly enabled
+MIN_SIGNAL_VOL_USDT=float(_e("MIN_SIGNAL_VOL_USDT","30000000"))   # 24h quote volume floor: thin coins (pump/dump prone) are never published
+ALLOW_DEGRADED_SOURCE=_e("ALLOW_DEGRADED_SOURCE","0")=="1"        # signals whose candles come from a non-Binance venue are withheld unless enabled
+DRIFT_AGAINST_ATR=0.5; DRIFT_CHASE_ATR=0.75                        # price vs signal-bar close, in 4H ATR: moved against us / already ran in our direction
 SIGNAL_MAX_AGE_MIN=_int("SIGNAL_MAX_AGE_MIN",90)   # a 4H signal is published only within this many minutes after its bar closed (live entry ~ backtest entry at next open)
 
 # ===== Ryma v10: single source of truth (live signals, radars, tracking and /bt all read THESE numbers) =====
@@ -277,7 +280,7 @@ SCALP_FRACS=(0.40,0.30,0.20,0.10)   # share of the position closed at each targe
 SCALP_STOP_PCT=(0.25,3.0)           # stop distance clamp, % of price
 SCALP_BE_R=0.05
 FUNDING_8H=0.0001                                                # funding estimate charged per 8h held (live + /bt)
-ALLOW_C_POSTS=_e("ALLOW_C_POSTS","1")=="1"                      # grade C = radar only (no confirmed 15M trigger): never published unless explicitly enabled
+ALLOW_C_POSTS=_e("ALLOW_C_POSTS","0")=="1"                      # grade C = radar only (no confirmed 15M trigger): never published unless explicitly enabled
 FREE_TP_COUNT=4; VIP_TP_COUNT=4                                  # RC8: FREE and VIP both get all 4 targets (trimming changed the tracked trade)
 VIP_B_PER_DAY=_int("VIP_B_PER_DAY",0); VIP_B_MIN_SCORE=_int("VIP_B_MIN_SCORE",7)   # best B setups are ALSO sent to VIP (4 targets)
 VIP_RESULTS_IN_FREE=_e("VIP_RESULTS_IN_FREE","1")=="1"         # mirror VIP results (wins AND losses) into FREE as teasers
@@ -1321,7 +1324,7 @@ def bottom_radar(sym):
 def short_radar(sym):
     """Radar: confirmed SHORT opportunity from the S_keltner system."""
     r=_ai_radar_result(sym,"short_opportunity")
-    if not r or r["side"]!=-1 or not r.get("opportunity") or not _grade_ok(r.get("grade","C")): return None
+    if not r or r["side"]!=-1 or not r.get("opportunity") or not _grade_ok(r.get("grade","C")) or not _publishable(r): return None
     try:
         d=r["df"]; last=d.iloc[-1]
         r["rsi"]=round(float(last["rsi"]),1) if pd.notna(last["rsi"]) else 50.0
@@ -1332,7 +1335,7 @@ def alpha_radar(sym):
     """Radar: confirmed LONG (L_vol_break) opportunity on a non-major coin that is also up over 7 days."""
     if sym in ALPHA_MAJORS_EXCLUDE: return None
     r=_ai_radar_result(sym,"alpha_opportunity")
-    if not r or r["side"]!=1 or not r.get("opportunity") or not _grade_ok(r.get("grade","C")): return None
+    if not r or r["side"]!=1 or not r.get("opportunity") or not _grade_ok(r.get("grade","C")) or not _publishable(r): return None
     try:
         d=get_candles(sym,"1d",60,ttl=600,min_bars=30)
         if d is None or len(d)<30: return None
@@ -2204,7 +2207,11 @@ def sys_decision(sym,d4,price=None,params=None,d1h=None):
         if side==-1 and np.isfinite(info["kcdn"]) and info["close"]>0:
             warnings.append(f"المسافة إلى قناة كلتنر السفلية: {100*(info['kcdn']/info['close']-1):+.2f}%")
     if opp and weak: warnings.append(f"{base} من العملات الضعيفة تاريخياً لنظام {cfg['name']} في أبحاثك؛ الدرجة B")
-    if opp and abs(price-info["close"])>0.75*atr: warnings.append("السعر الحالي ابتعد أكثر من 0.75×ATR عن إغلاق الإشارة؛ راجع الدخول")
+    drift=(price-info["close"])*side/atr if atr>0 else 0.0           # >0 = price already moved in the signal direction, <0 = against it
+    entry_ok=bool(-DRIFT_AGAINST_ATR<=drift<=DRIFT_CHASE_ATR)
+    if not entry_ok and opp:
+        opp=False; grade="C"
+        warnings.append(f"الإشارة ملغاة: السعر الحالي تحرك {abs(drift):.2f}×ATR {'عكس' if drift<0 else 'مع'} اتجاه الإشارة منذ إغلاق شمعة 4H ({'الشرط انكسر' if drift<0 else 'دخول متأخر'})")
     if SHOW_SIZING and opp and lv["lev"]<min(prm["lev"],SYS_LEV_MAX): warnings.append(f"الرافعة خُفّضت إلى {lv['lev']}x لأن الوقف واسع ({lv['stop_pct']}%)")
     if lv.get("mode")=="scalp" and a1 is None: warnings.append("شموع 1H غير متاحة؛ الوقف والأهداف مقدّرة من ATR 4H")
     if SHOW_SIZING: warnings.append(f"مخاطرة رأس المال عند الوقف ≈ {lv['cap_risk_pct']}% (هامش {lv['margin_pct']:g}% × {lv['lev']}x × وقف {lv['stop_pct']}%)")
@@ -2213,7 +2220,7 @@ def sys_decision(sym,d4,price=None,params=None,d1h=None):
                        "rvol_4h":round(info["rvol"],2) if np.isfinite(info["rvol"]) else None,
                        "long_met":nmet[1],"short_met":nmet[-1]},
             "conds":{s:[(n,bool(v)) for n,v in conds[s]] for s in (1,-1)},
-            "atr":atr,"lv":lv,"forced":not opp,"strategy":f"Ryma {cfg['name']}",
+            "atr":atr,"lv":lv,"forced":not opp,"strategy":f"Ryma {cfg['name']}","entry_ok":entry_ok,"entry_drift_atr":round(float(drift),2),
             "bar_t":int(d4["t"].iloc[-1]),"signal_close":info["close"],
             "confidence":None,"confidence_type":"not_calibrated",
             "setup":cfg["name"],"invalidation":"ضرب وقف الخسارة"}
@@ -2309,7 +2316,7 @@ def analyze(sym):
       opportunity=opp,ok=int(decision["factors"].get("conds_met",0)),total=int(decision["factors"].get("conds_total",4)),wait=False,forced=not opp,wait_reasons=warnings,
       reasons=decision.get("reasons",[]),warnings=list(dict.fromkeys(warnings)),score=decision.get("score",0),
       confidence=None,confidence_type="not_calibrated",watch=None,trends={"1d":bias_d,"4h":0,"1h":0},
-      lv=lv,price=price,degraded=degraded,source=source,bar_t=int(decision.get("bar_t") or bar_t),bar_t_1h=bar_t,
+      lv=lv,price=price,degraded=degraded,source=source,entry_ok=bool(decision.get("entry_ok",True)),entry_drift_atr=decision.get("entry_drift_atr"),bar_t=int(decision.get("bar_t") or bar_t),bar_t_1h=bar_t,
       rsi=float(df.iloc[-1]["rsi"]) if pd.notna(df.iloc[-1]["rsi"]) else 50.0,
       macd=float(df.iloc[-1]["macd"]) if pd.notna(df.iloc[-1]["macd"]) else 0.0,
       candle=candle,trend=trend,trend_d=("down" if bias_d==-1 else ("up" if bias_d==1 else "range")),
@@ -2795,7 +2802,7 @@ def golden_score(sym,debug=False,relaxed=False):
     """Golden = a CONFIRMED SYS opportunity. Strict: grade A. Relaxed: grade B. Unconfirmed (C) is never golden."""
     try:
         res=get_analysis(sym)
-        if not res or not res.get("lv") or not res.get("opportunity"): return None
+        if not res or not res.get("lv") or not res.get("opportunity") or not _publishable(res): return None
         grade=res.get("grade","C")
         if grade not in ("A+","A") and not (relaxed and grade=="B"): return None
         rank={"A+":4,"A":3,"B":2,"C":1}.get(grade,0)
@@ -4047,13 +4054,29 @@ def _sent_ok(sent,prefix):
 
 def _grade_ok(g): return g in ("A+","A","B") or (g=="C" and ALLOW_C_POSTS)
 
+_VOL_CACHE={"t":0.0,"m":{}}
+def vol24_usdt(sym):
+    """24h USDT-M futures quote volume from Binance (cached 10 min). None = unknown."""
+    if time.time()-_VOL_CACHE["t"]>600 or not _VOL_CACHE["m"]:
+        rows=binance_futures_all_tickers()
+        if rows: _VOL_CACHE.update(t=time.time(),m={x["symbol"].upper():float(x["volume"]) for x in rows})
+    return _VOL_CACHE["m"].get(str(sym).upper().split("/")[0])
+
+def _publishable(r):
+    """Hard publication gates beyond the signal rules: real Binance futures data, enough liquidity, entry not already invalidated/chased."""
+    if r.get("degraded") and not ALLOW_DEGRADED_SOURCE: return False
+    if r.get("entry_ok") is False: return False
+    v=vol24_usdt(r["sym"])
+    if v is None or v<MIN_SIGNAL_VOL_USDT: return False
+    return True
+
 async def run_autopost(bot):
     log.info("run_autopost: بدء المسح")
     syms=await asyncio.to_thread(trend_universe,500)
     results=await asyncio.to_thread(scan_sync,syms[:500])
     # own scanner: only CONFIRMED SYS opportunities (all 4 conditions on the closed 4H bar); tiering decided by route_tier()
     cands=[r for r in results if (r.get("opportunity") or (ALLOW_C_POSTS and _sys_forming(r))) and _grade_ok(r["grade"])
-           and r["sym"] not in WEAK_COINS and r["sym"] not in EXCLUDE_TICKERS]
+           and r["sym"] not in WEAK_COINS and r["sym"] not in EXCLUDE_TICKERS and _publishable(r)]
     if len(active_signals())>=MAX_OPEN:
         log.warning(f"MAX_OPEN {len(active_signals())}/{MAX_OPEN}"); return dict(vip=0,free=0,total=0)
     order=sorted(cands,key=lambda r:(-{"A+":3,"A":2,"B":1,"C":0}.get(r["grade"],0),-r.get("score",0),-r["rank"]))
