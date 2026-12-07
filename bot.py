@@ -227,7 +227,7 @@ HARD_MAX_HOLD_HOURS=96      # no trade may live longer than this (enforced in _s
 ALLOW_TREND_MODE=_e("ALLOW_TREND_MODE","0")=="1"   # daily trend plan has NO time cap (median hold ~14 days): disabled unless explicitly enabled
 MIN_SIGNAL_VOL_USDT=float(_e("MIN_SIGNAL_VOL_USDT","30000000"))   # 24h quote volume floor: thin coins (pump/dump prone) are never published
 ALLOW_DEGRADED_SOURCE=_e("ALLOW_DEGRADED_SOURCE","0")=="1"        # signals whose candles come from a non-Binance venue are withheld unless enabled
-DRIFT_AGAINST_ATR=0.5; DRIFT_CHASE_ATR=0.75                        # price vs signal-bar close, in 4H ATR: moved against us / already ran in our direction
+DRIFT_AGAINST_ATR=0.8; DRIFT_CHASE_ATR=1.1                        # price vs signal-bar close, in 4H ATR: moved against us / already ran in our direction (relaxed: fewer valid signals were being cancelled by small drift)
 SIGNAL_MAX_AGE_MIN=_int("SIGNAL_MAX_AGE_MIN",90)   # a 4H signal is published only within this many minutes after its bar closed (live entry ~ backtest entry at next open)
 
 # ===== Ryma v10: single source of truth (live signals, radars, tracking and /bt all read THESE numbers) =====
@@ -247,10 +247,10 @@ SYS_DEFAULTS=dict(lev=3,cap_h=96,long=True,short=True,mode="dyn",stop_k=1.2,tp_k
 DYN_STOP_ATR=(1.5,2.5)       # initial stop distance clamp in 4H ATR
 DYN_STOP_PCT=(0.020,0.060)   # ...and never tighter than 2.0% nor (unless 1.5 ATR itself is wider) wider than 6.0% of price
 DYN_TP_MIN_PCT=0.025         # RC8.1: TP1 is never closer than 2.5% of entry price
-DYN_TP_MAX_PCT=0.120         # RC8.1: TP4 is never farther than 12% of entry price
-DYN_TP_MAX_ATR_REACH=6.0     # ...nor farther than 6 ATR(4H) (so it is reachable inside 96h on low-volatility coins)
+DYN_TP_MAX_PCT=0.080         # tightened per owner request: TP4 is never farther than 8% of entry price (was 12% — too far/slow to realistically hit)
+DYN_TP_MAX_ATR_REACH=4.5     # ...nor farther than 4.5 ATR(4H) (so it is reachable sooner, inside 96h, on low-volatility coins)
 DYN_MIN_GAP_PCT=0.008        # minimum 0.8% between consecutive targets
-DYN_MAX_STOP_PCT=7.0         # a dyn setup whose stop would be wider than 7% of price is NOT published (targets capped at 12% would give R:R < 1.7)
+DYN_MAX_STOP_PCT=7.0         # a dyn setup whose stop would be wider than 7% of price is NOT published (targets capped at 8% would give R:R < ~1.15 on the widest stops)
 DYN_TP_R=(1.0,1.8,2.8,4.0)   # base target distances in units of the stop distance (then scaled by trend strength / compressed to stay reachable)
 DYN_FRACS=(0.30,0.25,0.25,0.20)   # share of the position closed at TP1..TP4
 DYN_TP_MIN_R=0.8             # TP1 is never closer than 0.8R
@@ -280,7 +280,7 @@ SCALP_FRACS=(0.40,0.30,0.20,0.10)   # share of the position closed at each targe
 SCALP_STOP_PCT=(0.25,3.0)           # stop distance clamp, % of price
 SCALP_BE_R=0.05
 FUNDING_8H=0.0001                                                # funding estimate charged per 8h held (live + /bt)
-ALLOW_C_POSTS=_e("ALLOW_C_POSTS","0")=="1"                      # grade C = radar only (no confirmed 15M trigger): never published unless explicitly enabled
+ALLOW_C_POSTS=_e("ALLOW_C_POSTS","1")=="1"                      # grade C = radar-quality (no confirmed breakout): now enabled by default per owner request, always published with its own "higher risk / watch" disclaimer. Set the Railway variable ALLOW_C_POSTS=0 to turn this back off without a code change.
 FREE_TP_COUNT=4; VIP_TP_COUNT=4                                  # RC8: FREE and VIP both get all 4 targets (trimming changed the tracked trade)
 VIP_B_PER_DAY=_int("VIP_B_PER_DAY",0); VIP_B_MIN_SCORE=_int("VIP_B_MIN_SCORE",7)   # best B setups are ALSO sent to VIP (4 targets)
 VIP_RESULTS_IN_FREE=_e("VIP_RESULTS_IN_FREE","1")=="1"         # mirror VIP results (wins AND losses) into FREE as teasers
@@ -2179,9 +2179,9 @@ def sys_decision(sym,d4,price=None,params=None,d1h=None):
     conds,info=sys_conditions(d,-1,prm)
     nmet={s:sum(1 for _,v in conds[s] if v) for s in (1,-1)}
     nfr={s:nmet[s]/max(1,len(conds[s])) for s in (1,-1)}
-    if sig!=0: side=sig
-    elif abs(nfr[1]-nfr[-1])>1e-9: side=1 if nfr[1]>nfr[-1] else -1
-    else: side=1 if info["close"]>=info["ema200"] else -1
+    if sig!=0: side=sig; side_lean=False
+    elif abs(nfr[1]-nfr[-1])>1e-9: side=1 if nfr[1]>nfr[-1] else -1; side_lean=abs(nfr[1]-nfr[-1])<0.26
+    else: side=1 if info["close"]>=info["ema200"] else -1; side_lean=True
     price=float(price) if price and np.isfinite(price) and price>0 else info["close"]
     opp=bool(sig!=0)
     base=sym.split("/")[0].upper()
@@ -2202,6 +2202,8 @@ def sys_decision(sym,d4,price=None,params=None,d1h=None):
     if too_wide: warnings.append(f"تقلب مرتفع جداً: الوقف سيكون {lv['stop_pct']}% (> {DYN_MAX_STOP_PCT:g}%) — لا إشارة")
     if not opp:
         warnings.append("ليست فرصة مؤكدة (درجة C): شروط النظام غير مكتملة على آخر شمعة 4H مغلقة — قراءة رادار للمراقبة فقط")
+        if side_lean:
+            warnings.append("⚠️ حتى اتجاه LONG/SHORT هنا تقديري وغير حاسم (الفرق بين الجهتين بسيط) — لا تُفتح صفقة فعلية بناءً عليه وحده")
         if side==1 and np.isfinite(info["dch20"]) and info["close"]>0:
             warnings.append(f"المسافة إلى اختراق Donchian20: {100*(info['dch20']/info['close']-1):+.2f}%")
         if side==-1 and np.isfinite(info["kcdn"]) and info["close"]>0:
@@ -3871,41 +3873,31 @@ def _ts_lines(res):
     return out
 
 def caption_free_ar(res):
+    """Minimal clean layout per owner request: direction+coin, entry, stop, targets, a short VIP nudge, risk line. No boxes/extra decoration."""
     lv=res["lv"]; sym=res["sym"]; side=res["side"]; grade=res.get("grade","C")
     cl=coin_link(sym,res.get("source","binance_fut"))
-    word="شراء (LONG)" if side==1 else "بيع (SHORT)"
-    lines=[f"{'🟢' if side==1 else '🔴'} <b>{word}</b> · <a href='{cl}'>#{sym}/USDT</a> 👆",
-           f"{TIER_LABEL.get(grade,grade)} · ⏱ المدة: {sys_hold_txt()}","━━━━━━━━━━━━━━",
-           f"💵 الدخول: <code>{fmt(lv['entry'])}</code>",f"🛑 وقف الخسارة: <code>{fmt(lv['sl'])}</code>"]
-    lines+=sys_info_lines(lv)+sys_ref_lines(lv,FREE_TP_COUNT)
-    lines.append("━━━━━━━━━━━━━━")
-    lines+=_ts_lines(res)
-    lines.append(f"📡 {display_source(res.get('source','binance_fut'))}")
+    word="LONG" if side==1 else "SHORT"
+    icon="🟢" if side==1 else "🔴"
+    lines=[f"{icon} <b>{word}</b> · <a href='{cl}'>#{sym}/USDT</a>","",
+           f"الدخول: <code>{fmt(lv['entry'])}</code>",f"الوقف: <code>{fmt(lv['sl'])}</code>",""]
+    lines+=sys_ref_lines(lv,FREE_TP_COUNT)
     if grade=="C":
-        lines+=["","⚠️ <b>مخاطرة أعلى:</b> تأكيد Ryma ضعيف — استخدم نصف حجمك المعتاد أو أقل والتزم بالوقف."]
-    lines+=["","نتابع الصفقة هنا حتى نهايتها (ربحًا أو خسارة).",
-            "","💎 <b>VIP</b>: صفقات A القوية + 4 أهداف كاملة + شارتات بنماذج فنية + متابعة لحظية — للاشتراك تواصل معنا 👇",
-            RISK_WARNING_AR,f"👤 {BRAND}"]
+        lines+=["","⚠️ فرصة مراقبة (C) — مخاطرة أعلى، استخدم نصف حجمك المعتاد أو أقل."]
+    lines+=["",f"💎 VIP: هدف رابع + سبقية بالوقت → {VIP_INVITE_LINK}",
+            "",RISK_WARNING_AR]
     return "\n".join(lines)
 
 def caption_vip_ar(res):
-    lv=res["lv"]; sym=res["sym"]; side=res["side"]; grade=res.get("grade","B")
+    """Minimal clean layout per owner request: direction+coin, entry, stop, all targets, risk line. No boxes/extra decoration."""
+    lv=res["lv"]; sym=res["sym"]; side=res["side"]
     cl=coin_link(sym,res.get("source","binance_fut"))
-    word="🟢 شراء (LONG)" if side==1 else "🔴 بيع (SHORT)"
-    lines=["╭━━━ 💎 RYMA VIP 💎 ━━━╮",f"┃ 🎯 {word}",f"┃ 📌 <a href='{cl}'>#{sym}/USDT</a> 👆",
-           f"┃ {TIER_LABEL.get(grade,grade)}",f"┃ 📡 {display_source(res.get('source','binance_fut'))}",
-           "╰━━━━━━━━━━━━━━━━━━━━━━━╯","",
-           f"💵 الدخول: <code>{fmt(lv['entry'])}</code>",f"🛑 وقف الخسارة: <code>{fmt(lv['sl'])}</code>"]
-    lines+=sys_info_lines(lv)+sys_ref_lines(lv,VIP_TP_COUNT)
-    lines+=["",f"⏱ المدة: حتى {sys_hold_txt()}"]
-    lines+=[""]+_ts_lines(res)
-    why=[str(x) for x in (res.get("reasons") or [])[:3]]
-    if why: lines+=["","🧭 <b>سبب الفرصة:</b>"]+[f"• {x}" for x in why]
-    pats=res.get("patterns",[])
-    if pats:
-        lines.append("🕯 النموذج: "+" | ".join(f"{p['name']}{'['+p.get('tf','').upper()+']' if p.get('tf') else ''}" for p in pats[:2]))
-    lines+=["",RISK_WARNING_AR,f"👤 {BRAND}"]
-    return "\n".join(x for x in lines if x is not None)
+    word="LONG" if side==1 else "SHORT"
+    icon="🟢" if side==1 else "🔴"
+    lines=[f"{icon} <b>{word}</b> · <a href='{cl}'>#{sym}/USDT</a>","",
+           f"الدخول: <code>{fmt(lv['entry'])}</code>",f"الوقف: <code>{fmt(lv['sl'])}</code>",""]
+    lines+=sys_ref_lines(lv,VIP_TP_COUNT)
+    lines+=["",RISK_WARNING_AR]
+    return "\n".join(lines)
 
 def vip_result_teaser(coin,side,e,trade):
     """FREE-channel post about a VIP trade: coin, direction and outcome only (never entry/levels). Losses are always included."""
