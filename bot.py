@@ -87,7 +87,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.3 · Dual Engine + Dynamic TP1-4 (2.5-12%) + entry-drift/liquidity gates · 2026-12-03"
+BOT_VERSION = "Ryma Crypto RC8.4 · Dual Engine + Dynamic TP1-4 (2.5-8%) + wider swing-stop buffer + entry-drift/liquidity gates · 2026-12-08"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -203,7 +203,7 @@ CORE_COINS = ["BTC","ETH","BNB","XRP","ADA","DOGE","AVAX","LTC","NEAR","SUI","AT
 MEME_COINS = ["TIA","FLOKI","INJ"] 
 ALPHA_COINS = ["ETH","BNB","SOL","SUI","NEAR","INJ","TIA","FLOKI","APT","ARB"]
 COINS = CORE_COINS + MEME_COINS
-WEAK_COINS = set()
+WEAK_COINS = {"TRUMP","FIL","WLD","WLFI"}   # backtest (2y, TOP50): worst performers by far (-16.6R/-14.5R/-9.2R/-7.5R) — excluded from autopost entirely
 DAILY_EXCLUDE = {"BTC","ETH","BNB","SOL","XRP","DOGE","ADA","TRX","LTC","DOT","LINK","AVAX","TON","SHIB","PEPE","USDC","FDUSD","TUSD","USDT","DAI","BUSD","USDP","USDD","USDE","PYUSD","EUR","AEUR"} | EXCLUDE_TICKERS
 STABLES = {"USDC","FDUSD","TUSD","USDT","DAI","BUSD","USDP","USDD","USDE","PYUSD","EUR","AEUR"}
 
@@ -218,7 +218,7 @@ CANDLE_TTL, PRICE_TTL = 180, 45
 MIN_BARS = 215; CHART_BARS = 90; SCAN_WORKERS = 4; MAX_OPEN = 100
 VIP_POSTS_PER_CYCLE = _int("VIP_POSTS_PER_CYCLE",2); FREE_POSTS_PER_CYCLE = _int("FREE_POSTS_PER_CYCLE",3); FREE_MAX_PER_DAY = _int("FREE_MAX_PER_DAY",12); VIP_MAX_PER_DAY = _int("VIP_MAX_PER_DAY",7)   # daily ceilings: VIP up to 5 trades, FREE up to 12 posts
 CYCLE_AUTOPOST=900; CYCLE_SHORT_FREE=14400; CYCLE_MARKET_SUMMARY=16200
-CYCLE_PREDICT=14400; CYCLE_ALPHA_SUMMARY=14400; CYCLE_BOTTOMS_AUTO=21600
+CYCLE_PREDICT=1800; CYCLE_ALPHA_SUMMARY=14400; CYCLE_BOTTOMS_AUTO=21600   # tightened from 4h to 30min per owner request: catch forming setups sooner, closer to real-time
 CYCLE_GOLDEN=18000; CYCLE_PROMO=604800; CROSS_CHECK_INTERVAL=3600
 SMART_PROFIT_DAYS=99; SMART_MAX_AGE_DAYS=99; SMART_FORCE_DAYS=99   # live-only early exits OFF (RC8 fix: the old value 3 closed trades after 72h with a stale R); only the 96h time stop applies
 SMART_FILL_TRIGGER=0.8; CLEANUP_EVERY_CYCLES=12
@@ -244,8 +244,8 @@ SYS_LIQ_FRAC=0.6             # stop must sit within 60% of the liquidation dista
 SYS_REF_ATR=(1.0,2.0,3.0,4.0)  # informational reference levels in 4H ATR units (swing exits by trailing stop, no fixed target)
 SYS_DEFAULTS=dict(lev=3,cap_h=96,long=True,short=True,mode="dyn",stop_k=1.2,tp_k=1.0,long_engine="vol_break",short_engine="keltner",regime="off")   # default = daily LONG trend (the only plan that held on your data); swing/scalp stay selectable
 # ===== RC8 dynamic exit plan ("dyn"): stop from structure+ATR, 4 real targets, BE after TP1, trailing after TP2, 96h cap =====
-DYN_STOP_ATR=(1.5,2.5)       # initial stop distance clamp in 4H ATR
-DYN_STOP_PCT=(0.020,0.060)   # ...and never tighter than 2.0% nor (unless 1.5 ATR itself is wider) wider than 6.0% of price
+DYN_STOP_ATR=(1.8,2.8)       # initial stop distance clamp in 4H ATR (widened from 1.5-2.5: backtest showed 839/2216 trades = 37.9% hit the hard stop outright — a large share look like normal-volatility noise catching a too-tight stop, not a wrong direction)
+DYN_STOP_PCT=(0.025,0.065)   # ...and never tighter than 2.5% nor (unless the ATR distance itself is wider) wider than 6.5% of price
 DYN_TP_MIN_PCT=0.025         # RC8.1: TP1 is never closer than 2.5% of entry price
 DYN_TP_MAX_PCT=0.080         # tightened per owner request: TP4 is never farther than 8% of entry price (was 12% — too far/slow to realistically hit)
 DYN_TP_MAX_ATR_REACH=4.5     # ...nor farther than 4.5 ATR(4H) (so it is reachable sooner, inside 96h, on low-volatility coins)
@@ -2004,7 +2004,7 @@ def _dyn_levels(price,side,atr,ctx=None):
     hi=max(lo,min(DYN_STOP_ATR[1]*atr,DYN_STOP_PCT[1]*price))
     dist=None
     for s_ in stopref:
-        d_=abs(price-s_)+0.25*atr
+        d_=abs(price-s_)+0.40*atr   # widened buffer beyond the swing level (was 0.25 ATR): backtest showed 38% of trades hit the hard stop outright, much of it likely ordinary wick noise clearing a too-tight buffer rather than a real reversal
         if d_>=lo: dist=d_; break
     if dist is None or dist>hi: dist=min(max(2.0*atr,lo),hi)
     rk=ctx.get("atr_rank")
@@ -4245,14 +4245,14 @@ async def predict_loop(app):
         try:
             if VIP_CHANNEL_ID:
                 syms=await asyncio.to_thread(top_symbols,40)
-                preds=await asyncio.to_thread(predictive_scan,syms[:30])
+                preds=await asyncio.to_thread(predictive_scan,syms[:40])
                 if preds:
-                    lines=["🔮 رادار التنبؤ — إعدادات قيد التكوّن","━━━━━━━━━━━━━━━━",""]
+                    lines=["🔮 رادار مبكر — إعدادات قيد التكوّن (قبل التأكيد)",""]
                     for p in preds[:7]:
                         icon="🟢" if p["direction"]=="LONG" else "🔴"
-                        decision="🟢 شراء" if p["direction"]=="LONG" else "🔴 بيع"
                         reasons=" | ".join(p["reasons"][:3])
-                        lines+=[f"{icon} #{p['sym']} ({p['score']}/9)",f"   {reasons}",f"   🎯 القرار المتوقع: {decision}"]
+                        lines+=[f"{icon} #{p['sym']} — {p['direction']} ({p['score']}/9)",f"   {reasons}"]
+                    lines+=["","⚠️ تنبيه مبكر غير مؤكّد بعد — ينتظر إغلاق الشمعة القادمة؛ ليست توصية للدخول الآن."]
                     await app.bot.send_message(VIP_CHANNEL_ID,"\n".join(lines),protect_content=PROTECT,link_preview_options=NO_PREVIEW)
         except asyncio.CancelledError: raise
         except Exception: log.exception("predict")
