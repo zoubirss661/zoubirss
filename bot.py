@@ -203,7 +203,7 @@ CORE_COINS = ["BTC","ETH","BNB","XRP","ADA","DOGE","AVAX","LTC","NEAR","SUI","AT
 MEME_COINS = ["TIA","FLOKI","INJ"] 
 ALPHA_COINS = ["ETH","BNB","SOL","SUI","NEAR","INJ","TIA","FLOKI","APT","ARB"]
 COINS = CORE_COINS + MEME_COINS
-WEAK_COINS = {"TRUMP","FIL","WLD","WLFI"}   # backtest (2y, TOP50): worst performers by far (-16.6R/-14.5R/-9.2R/-7.5R) — excluded from autopost entirely
+WEAK_COINS = {"TRUMP","FIL","WLD","WLFI","TRX"}   # backtest (2y): worst performers by far — excluded from autopost entirely. TRX was already soft-tagged "weak" (grade B, SHORT) in SYS_CFG but the fixed-universe /bt ALL backtest confirmed it is net negative (-11.0R/74 trades, PF well under 1), so it is now fully excluded rather than just downgraded
 DAILY_EXCLUDE = {"BTC","ETH","BNB","SOL","XRP","DOGE","ADA","TRX","LTC","DOT","LINK","AVAX","TON","SHIB","PEPE","USDC","FDUSD","TUSD","USDT","DAI","BUSD","USDP","USDD","USDE","PYUSD","EUR","AEUR"} | EXCLUDE_TICKERS
 STABLES = {"USDC","FDUSD","TUSD","USDT","DAI","BUSD","USDP","USDD","USDE","PYUSD","EUR","AEUR"}
 
@@ -250,7 +250,7 @@ DYN_TP_MIN_PCT=0.025         # RC8.1: TP1 is never closer than 2.5% of entry pri
 DYN_TP_MAX_PCT=0.080         # tightened per owner request: TP4 is never farther than 8% of entry price (was 12% — too far/slow to realistically hit)
 DYN_TP_MAX_ATR_REACH=4.5     # ...nor farther than 4.5 ATR(4H) (so it is reachable sooner, inside 96h, on low-volatility coins)
 DYN_MIN_GAP_PCT=0.008        # minimum 0.8% between consecutive targets
-DYN_MAX_STOP_PCT=7.0         # a dyn setup whose stop would be wider than 7% of price is NOT published (targets capped at 8% would give R:R < ~1.15 on the widest stops)
+DYN_MAX_STOP_PCT=8.0         # a dyn setup whose stop would be wider than 8% of price is NOT published (raised from 7%: the wider swing-stop buffer was pushing ~28% of setups past the old 7% cutoff, so they were silently dropped instead of published — this recovers that volume while keeping the noise-reduction benefit)
 DYN_TP_R=(1.0,1.8,2.8,4.0)   # base target distances in units of the stop distance (then scaled by trend strength / compressed to stay reachable)
 DYN_FRACS=(0.30,0.25,0.25,0.20)   # share of the position closed at TP1..TP4
 DYN_TP_MIN_R=0.8             # TP1 is never closer than 0.8R
