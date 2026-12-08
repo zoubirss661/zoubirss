@@ -1260,13 +1260,13 @@ def _ai_radar_result(sym, kind="opportunity"):
         return None
 
 
-def _sys_near(res,min_met=3):
-    """'Almost a signal': 4H systems -> >=3/4 conditions; daily trend -> BTC gate open and price within 5% under the 20-day high."""
+def _sys_near(res,min_met=2):
+    """'Almost a signal': 4H systems -> >=2/4 conditions (loosened from 3/4 per owner request: more frequent C-grade/forming posts, always carries the explicit "not confirmed / higher risk" disclaimer); daily trend -> BTC gate open and price within 5% under the 20-day high."""
     f=res.get("factor_scores") or {}
     if f.get("trend"): return bool(f.get("setup_ok"))
     return int(f.get("conds_met",0))>=min(min_met,max(1,int(f.get("conds_total",4))-1))
 
-def _sys_forming(res,min_met=3):
+def _sys_forming(res,min_met=2):
     return (not res.get("opportunity")) and _sys_near(res,min_met)
 
 def _sys_missing(res):
