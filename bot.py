@@ -4179,6 +4179,11 @@ async def morning_brief_loop(app):
             txt=await asyncio.to_thread(build_market_summary,["BTC","ETH","BNB","SOL","XRP"])
             if txt:
                 txt=txt.replace("📊 تنبيهات السوق","🌅 <b>الإحاطة الصباحية</b>",1)
+                with store.lock:
+                    posted_24h=sum(1 for v in store.data.get("posted",{}).values() if v>now_s()-86400)
+                if posted_24h==0:
+                    txt+=("\n\n📡 <b>تحديث شفاف:</b> ما نشرنا صفقة بآخر 24 ساعة — السوق لم يعطِ إعداداً يحقق معايير الجودة لدينا بعد. "
+                          "نفضّل الانتظار على نشر صفقة ضعيفة. المسح مستمر كل 15 دقيقة وسننشر فوراً عند ظهور فرصة حقيقية.")
                 await notify_both(app.bot,txt,protect=True)
                 await notify_free(app.bot,txt)
         except asyncio.CancelledError: raise
@@ -4239,21 +4244,30 @@ async def market_summary_loop(app):
         except Exception: log.exception("market_summary")
         await asyncio.sleep(CYCLE_MARKET_SUMMARY)
 
+_predict_cycle_n=0
 async def predict_loop(app):
+    global _predict_cycle_n
     await asyncio.sleep(120)
     while True:
         try:
-            if VIP_CHANNEL_ID:
-                syms=await asyncio.to_thread(top_symbols,40)
-                preds=await asyncio.to_thread(predictive_scan,syms[:40])
-                if preds:
-                    lines=["🔮 رادار مبكر — إعدادات قيد التكوّن (قبل التأكيد)",""]
-                    for p in preds[:7]:
-                        icon="🟢" if p["direction"]=="LONG" else "🔴"
-                        reasons=" | ".join(p["reasons"][:3])
-                        lines+=[f"{icon} #{p['sym']} — {p['direction']} ({p['score']}/9)",f"   {reasons}"]
-                    lines+=["","⚠️ تنبيه مبكر غير مؤكّد بعد — ينتظر إغلاق الشمعة القادمة؛ ليست توصية للدخول الآن."]
-                    await app.bot.send_message(VIP_CHANNEL_ID,"\n".join(lines),protect_content=PROTECT,link_preview_options=NO_PREVIEW)
+            syms=await asyncio.to_thread(top_symbols,40)
+            preds=await asyncio.to_thread(predictive_scan,syms[:40])
+            if preds and VIP_CHANNEL_ID:
+                lines=["🔮 رادار مبكر — إعدادات قيد التكوّن (قبل التأكيد)",""]
+                for p in preds[:7]:
+                    icon="🟢" if p["direction"]=="LONG" else "🔴"
+                    reasons=" | ".join(p["reasons"][:3])
+                    lines+=[f"{icon} #{p['sym']} — {p['direction']} ({p['score']}/9)",f"   {reasons}"]
+                lines+=["","⚠️ تنبيه مبكر غير مؤكّد بعد — ينتظر إغلاق الشمعة القادمة؛ ليست توصية للدخول الآن."]
+                await app.bot.send_message(VIP_CHANNEL_ID,"\n".join(lines),protect_content=PROTECT,link_preview_options=NO_PREVIEW)
+            # once every ~4h (8 cycles of 30min), give FREE a 1-coin teaser so that channel stays visibly active too,
+            # without giving away the full VIP-exclusive radar list.
+            _predict_cycle_n+=1
+            if preds and CHANNEL_ID and _predict_cycle_n%8==0:
+                p=preds[0]; icon="🟢" if p["direction"]=="LONG" else "🔴"
+                txt=(f"🔮 رادار مبكر\n\n{icon} #{p['sym']} — {p['direction']} ({p['score']}/9)\nإعداد قيد التكوّن، غير مؤكّد بعد.\n\n"
+                     f"💎 القائمة الكاملة (حتى 7 عملات، أسرع وأوضح) حصرية لمشتركي VIP → {VIP_INVITE_LINK}")
+                await app.bot.send_message(CHANNEL_ID,txt,protect_content=PROTECT,link_preview_options=NO_PREVIEW)
         except asyncio.CancelledError: raise
         except Exception: log.exception("predict")
         await asyncio.sleep(CYCLE_PREDICT)
