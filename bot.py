@@ -87,7 +87,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.4 · Dual Engine + Dynamic TP1-4 (2.5-8%) + wider swing-stop buffer + entry-drift/liquidity gates · 2026-12-08"
+BOT_VERSION = "Ryma Crypto RC8.5 · Futures-only universe + $50k volume floor + daily momentum priority + publish-path diagnostics · 2026-12-09"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -295,7 +295,7 @@ V10_RR_SETS={"base":(1.0,1.7,2.6,3.8),"runner":(1.5,2.5,4.0,6.0)}
 REAL_FEE=0.0005; REAL_SLIP=0.0002     # realistic majors cost (taker 0.05% + 0.02% slippage per side), shown next to the configured one
 
 def in_cooldown(sym): return False   # SYS systems have no cooldown rule (not part of the researched rules)
-MIN_DAILY_VOLUME_USD=5_000_000; VIP_MIN_LIQUIDITY=3_000_000; RISK_SIZE={"A+":0.10,"A":0.10,"B":0.08,"C":0.05}
+MIN_DAILY_VOLUME_USD=MIN_SIGNAL_VOL_USDT; VIP_MIN_LIQUIDITY=MIN_SIGNAL_VOL_USDT; RISK_SIZE={"A+":0.10,"A":0.10,"B":0.08,"C":0.05}
 PREDICT_BB_SQZ=0.75; PREDICT_VOL_BUILDUP=1.4; PREDICT_RSI_NEUTRAL=(42,58)
 PREDICT_OI_CHANGE_MIN=3.0; PREDICT_FUNDING_EXTREME=0.05; PREDICT_TOP_N=10; PREDICT_TF="4h"
 BOTTOM_MIN_DIFF=-60; BOTTOM_MAX_DIFF=-10; BOTTOM_RSI_RANGE=(25,55)
@@ -824,24 +824,64 @@ def ticker_change(sym):
     return price,change_24h,change_7d
 
 _top_movers_cache=[0,[],[]]
-def _movers_from_ccxt(ex_name,min_change=DAILY_MIN_CHANGE,min_vol=DAILY_MIN_VOLUME):
+_FUTURES_TICKER_CACHE={}
+def _linear_futures_ticker_rows(exchange_id,options):
+    """Cached 24h tickers from USDT-settled linear perpetuals only (never spot)."""
+    cached=_FUTURES_TICKER_CACHE.get(exchange_id)
+    if cached and time.time()-cached[0]<180: return cached[1]
     try:
-        if _down.get(ex_name,0)>time.time(): return []
-        ex=get_ex(ex_name)
-        with _ex_lock[ex_name]: tickers=ex.fetch_tickers()
+        ex=_v10_get_futures_exchange(exchange_id,options)
+        lock=_v10_futures_locks[exchange_id]
+        with lock:
+            markets=ex.load_markets()
+            tickers=ex.fetch_tickers()
         rows=[]
-        for s,t in tickers.items():
-            if not s.endswith("/USDT") or ":" in s: continue
-            base=s.split("/")[0]
-            if not base or base in DAILY_EXCLUDE or base in EXCLUDE_TICKERS: continue
-            if re.search(r"(UP|DOWN|BULL|BEAR|3L|3S|USDT|USDC)$",base): continue
+        for symbol,t in (tickers or {}).items():
+            m=markets.get(symbol) or {}
+            if not m.get("swap") or not m.get("linear") or str(m.get("quote","")).upper()!="USDT" or str(m.get("settle","")).upper()!="USDT": continue
+            if m.get("active") is False: continue
+            base=str(m.get("base") or "").upper()
+            if not base or base in STABLES or base in EXCLUDE_TICKERS or re.search(r"(UP|DOWN|BULL|BEAR|3L|3S)$",base): continue
+            info=t.get("info") or {}
             try:
-                ch=float(t.get("percentage") or 0); price=float(t.get("last") or 0)
-                qv=float(t.get("quoteVolume") or 0)
-            except Exception: continue
-            if price<=0 or qv<min_vol or abs(ch)<min_change: continue
-            rows.append(dict(symbol=base,change=ch,price=price,volume=qv,src=ex_name))
+                price=float(t.get("last") or t.get("close") or info.get("lastPrice") or info.get("last") or 0)
+                change=t.get("percentage")
+                if change is None:
+                    raw=info.get("priceChangePercent") or info.get("changePercentage") or info.get("change24h")
+                    change=float(raw) if raw not in (None,"") else None
+                if change is None and price>0 and float(t.get("open") or 0)>0:
+                    change=(price/float(t["open"])-1.0)*100.0
+                change=float(change or 0.0)
+                qv=t.get("quoteVolume")
+                if qv in (None,""):
+                    for key in ("turnover24h","turnoverOf24h","quoteVolume","usdtVolume","quote_volume","volume_24h_quote","volume24hQuote","volValue","volCcy24h"):
+                        raw=info.get(key)
+                        if raw not in (None,""):
+                            qv=float(raw)*(price if key=="volCcy24h" else 1.0)
+                            break
+                if qv in (None,"") and t.get("baseVolume") not in (None,"") and price>0:
+                    qv=float(t.get("baseVolume"))*price
+                qv=float(qv or 0.0)
+            except Exception:
+                continue
+            if price>0 and qv>0:
+                rows.append(dict(symbol=base,change=change,price=price,volume=qv,src=exchange_id))
+        _FUTURES_TICKER_CACHE[exchange_id]=(time.time(),rows)
         return rows
+    except Exception as ex:
+        log.debug("linear futures tickers %s: %s",exchange_id,ex)
+        return cached[1] if cached else []
+
+def _movers_from_ccxt(ex_name,min_change=DAILY_MIN_CHANGE,min_vol=DAILY_MIN_VOLUME):
+    """Compatibility wrapper; mover inputs now come from linear Futures swaps, not spot tickers."""
+    aliases={"kucoin":"kucoinfutures"}
+    exchange_id=aliases.get(ex_name,ex_name)
+    try:
+        spec=next((x for x in _V10_FUTURE_EXCHANGES if x[1]==exchange_id),None)
+        if not spec: return []
+        rows=_linear_futures_ticker_rows(spec[1],spec[2])
+        return [dict(x) for x in rows if abs(float(x.get("change",0)))>=min_change and float(x.get("volume",0))>=min_vol
+                and x["symbol"] not in DAILY_EXCLUDE]
     except Exception: return []
 
 def _movers_from_binance_mirror(min_change=DAILY_MIN_CHANGE,min_vol=DAILY_MIN_VOLUME):
@@ -857,9 +897,9 @@ def get_top_movers(force=False):
     if not force and time.time()-_top_movers_cache[0]<180:
         return _top_movers_cache[1],_top_movers_cache[2]
     all_rows=_movers_from_binance_mirror()
-    if is_multi_exchange():
-        for ex_name in ["okx","kucoin","bitget","gateio","mexc","bybit"]:
-            all_rows+=_movers_from_ccxt(ex_name)
+    # Fallback linear-Futures venues stay active even when spot multi-exchange tools are disabled.
+    for ex_name in ["okx","kucoin","bitget","gateio","mexc","bybit","htx"]:
+        all_rows+=_movers_from_ccxt(ex_name)
     best_by_sym={}
     for x in all_rows:
         sym=x["symbol"]
@@ -1399,75 +1439,51 @@ _top_cache=[0,[]]
 TREND_SKIP={"USDG","USD1","RLUSD","USDS","USDD","FRAX","GUSD","LUSD","SUSD","USDX","EURC","XAUT","PAXG","WBTC","WETH","STETH","WSTETH","WBETH","CBBTC","BTCB","USDT0","USDY","BUIDL","FDUSD","USDE","PYUSD","TUSD","USDC","DAI","BUSD","USDP","USDT","EUR","AEUR"}
 _UNIV_CACHE=[0.0,[]]
 def trend_universe(n=200):
-    """Liquid coins for the daily-trend scan and /bt TOPn: Binance futures if reachable + spot USDT tickers of every fast exchange, merged by
-    base symbol (max 24h quote volume). Stable / wrapped / gold tokens and leveraged tokens are dropped; majors are KEPT (they trade well in this plan)."""
+    """USDT linear-Futures universe ranked by 24h quote volume; Binance first, then Futures fallback venues."""
     if time.time()-_UNIV_CACHE[0]<1800 and len(_UNIV_CACHE[1])>=min(n,30): return _UNIV_CACHE[1][:n]
     vol={}
     def add(base,qv):
         base=str(base).upper()
-        if not re.fullmatch(r"[A-Z0-9]{2,12}",base) or base in TREND_SKIP or base in EXCLUDE_TICKERS or re.search(r"(\d+[LS]|BULL|BEAR)$",base): return
-        try: vol[base]=max(vol.get(base,0.0),float(qv or 0))
+        if not re.fullmatch(r"[A-Z0-9]{2,12}",base) or base in TREND_SKIP or base in EXCLUDE_TICKERS or base in STABLES or re.search(r"(\d+[LS]|BULL|BEAR)$",base): return
+        try:
+            qv=float(qv or 0)
+            if qv>=MIN_SIGNAL_VOL_USDT: vol[base]=max(vol.get(base,0.0),qv)
         except Exception: pass
     try:
         for x in (binance_futures_all_tickers() or []): add(x["symbol"],x["volume"])
-    except Exception as _ex: log.debug("universe binance: %s",_ex)
-    for name in FAST_EXCHANGES:
-        if name=="binance" or _down.get(name,0)>time.time(): continue
+    except Exception as _ex: log.debug("universe Binance Futures: %s",_ex)
+    # The ordinary CCXT clients are spot-configured; use the dedicated linear-swap clients here.
+    for _label,exchange_id,options in _V10_FUTURE_EXCHANGES:
         try:
-            ex=get_ex(name)
-            with _ex_lock[name]: tk=ex.fetch_tickers()
-            for s_,t_ in tk.items():
-                if s_.endswith("/USDT") and ":" not in s_: add(s_.split("/")[0],t_.get("quoteVolume") or 0)
-        except Exception as _ex: log.debug("universe %s: %s",name,_ex)
-    swaps=set()
-    for name in ("okx","kucoin","mexc","bybit","gateio","bitget"):
-        if _down.get(name,0)>time.time(): continue
-        try:
-            ex=get_ex(name)
-            with _ex_lock[name]: mk=ex.load_markets()
-            for m in mk.values():
-                if m.get("swap") and m.get("linear") and str(m.get("quote","")).upper()=="USDT" and m.get("active",True) is not False: swaps.add(str(m.get("base","")).upper())
-        except Exception as _ex: log.debug("swap markets %s: %s",name,_ex)
-    if len(swaps)>=50: vol={b:v for b,v in vol.items() if b in swaps}        # drop spot-only junk (tokenised stocks / ETFs like RGOOG, RSOXL)
-    out=[b for _,b in sorted(((v,b) for b,v in vol.items() if v>=1e6),reverse=True)]
+            for x in _linear_futures_ticker_rows(exchange_id,options): add(x["symbol"],x["volume"])
+        except Exception as _ex: log.debug("universe Futures %s: %s",exchange_id,_ex)
+    out=[b for _,b in sorted(((v,b) for b,v in vol.items()),reverse=True)]
+    # Known symbols remain scan fallbacks only; the publication gate still enforces live Futures volume >= $50k.
     if len(out)<30: out=list(dict.fromkeys(out+[c for c in COINS if c not in TREND_SKIP]))
     _UNIV_CACHE[0],_UNIV_CACHE[1]=time.time(),out
-    log.info("trend_universe: %d coins",len(out))
+    log.info("trend_universe: %d coins (Futures volume floor $%.0f)",len(out),MIN_SIGNAL_VOL_USDT)
     return out[:n]
 
 def top_symbols(n=60,binance_only=False):
     if not binance_only and time.time()-_top_cache[0]<1800 and _top_cache[1]: return _top_cache[1][:n]
+    rows=[]
     try:
-        rows=binance_futures_all_tickers()
-        if rows:
-            rows=[(x["volume"],x["symbol"]) for x in rows if x["volume"]>2e6 and x["symbol"] not in EXCLUDE_TICKERS and x["symbol"] not in TREND_SKIP and x["symbol"] not in STABLES]
-            rows.sort(reverse=True)
-            if rows:
-                _top_cache[0],_top_cache[1]=time.time(),[b for _,b in rows]
-                return _top_cache[1][:n]
-    except Exception as _ex: log.debug('ignored: %s', _ex)
-    if binance_only: return COINS[:n]
-    if is_multi_exchange():
-        for name in FAST_EXCHANGES:
-            if name=="binance": continue
-            if _down.get(name,0)>time.time(): continue
+        for x in (binance_futures_all_tickers() or []):
+            if float(x.get("volume",0))>=MIN_SIGNAL_VOL_USDT and x["symbol"] not in EXCLUDE_TICKERS and x["symbol"] not in TREND_SKIP and x["symbol"] not in STABLES:
+                rows.append((float(x["volume"]),x["symbol"]))
+    except Exception as _ex: log.debug("top_symbols Binance Futures: %s",_ex)
+    if not rows and not binance_only:
+        for _label,exchange_id,options in _V10_FUTURE_EXCHANGES:
             try:
-                ex=get_ex(name)
-                with _ex_lock[name]: tk=ex.fetch_tickers()
-                rows=[]
-                for s,t in tk.items():
-                    if not s.endswith("/USDT") or ":" in s: continue
-                    base=s.split("/")[0]
-                    if base in DAILY_EXCLUDE or base in EXCLUDE_TICKERS or base in TREND_SKIP: continue
-                    if re.search(r"(UP|DOWN|BULL|BEAR|3L|3S)$",base): continue
-                    qv=t.get("quoteVolume") or 0
-                    if qv and qv>2e6: rows.append((qv,base))
-                rows.sort(reverse=True)
-                if rows:
-                    _top_cache[0],_top_cache[1]=time.time(),[b for _,b in rows]
-                    return _top_cache[1][:n]
+                rows.extend((float(x["volume"]),x["symbol"]) for x in _linear_futures_ticker_rows(exchange_id,options)
+                            if float(x.get("volume",0))>=MIN_SIGNAL_VOL_USDT and x["symbol"] not in DAILY_EXCLUDE and x["symbol"] not in TREND_SKIP)
             except Exception: continue
-    return COINS[:n]
+    rows.sort(reverse=True)
+    if rows:
+        _top_cache[0],_top_cache[1]=time.time(),[b for _,b in rows]
+        return _top_cache[1][:n]
+    if binance_only: return COINS[:n]
+    return trend_universe(n)
 
 _HOT=[0,["BTC","ETH"]]
 def hot_coins_for(sym):
@@ -2860,7 +2876,7 @@ def golden_scan(max_results=2,progress_cb=None):
         rows=binance_futures_all_tickers()
         if rows:
             rows_sorted=sorted(rows,key=lambda x:-x["volume"])
-            syms=[x["symbol"] for x in rows_sorted if x["volume"]>2_000_000 and x["symbol"] not in EXCLUDE_TICKERS][:150]
+            syms=[x["symbol"] for x in rows_sorted if x["volume"]>=MIN_SIGNAL_VOL_USDT and x["symbol"] not in EXCLUDE_TICKERS][:150]
         else: syms=top_symbols(600,binance_only=True)
     except Exception: syms=top_symbols(600,binance_only=True)
     if not syms: return []
@@ -4039,14 +4055,20 @@ def _signal_fresh(r):
     except Exception: return True
     return (time.time()*1000-bar_end)<=SIGNAL_MAX_AGE_MIN*60000
 
-def _can_post(r):
+def _post_block_reason(r,active=None):
     key=f"{r['sym']}:{r['tf']}:{r['bar_t']}"
-    if key in store.data["posted"]: return False
-    if not _signal_fresh(r): return False
-    if recently_posted(r["sym"],6) or in_cooldown(r["sym"]): return False
-    act=active_signals()
-    if len(act)>=MAX_OPEN: return False        # the channel is not a portfolio: subscribers size their own; /bt portfolio uses SYS_MAX_CONCURRENT
-    return not any(p["coin"]==r["sym"] for p in act)
+    with store.lock: already=key in store.data["posted"]
+    if already: return "نُشرت نفس شمعة الإشارة سابقاً"
+    if not _signal_fresh(r): return "انتهت نافذة صلاحية الإشارة"
+    if recently_posted(r["sym"],6): return "تكرار: نُشرت العملة خلال آخر 6 ساعات"
+    if in_cooldown(r["sym"]): return "العملة في فترة تهدئة"
+    act=active if active is not None else active_signals()
+    if len(act)>=MAX_OPEN: return f"بلغ حد الإشارات المفتوحة {MAX_OPEN}"
+    if any(p.get("coin")==r["sym"] for p in act): return "توجد إشارة مفتوحة بالفعل لنفس العملة"
+    return None
+
+def _can_post(r):
+    return _post_block_reason(r) is None
 
 def _mark_posted(r):
     key=f"{r['sym']}:{r['tf']}:{r['bar_t']}"
@@ -4121,28 +4143,38 @@ def vol24_usdt(sym):
                 log.debug("24h Futures volume %s via %s: %s",base,label,_ex)
     return float(v) if v is not None else None
 
-def _publishable(r):
-    """Hard publication gates beyond the signal rules: real Binance futures data, enough liquidity, entry not already invalidated/chased."""
-    if r.get("degraded") and not ALLOW_DEGRADED_SOURCE: return False
-    if r.get("entry_ok") is False: return False
+def _publish_block_reason(r):
+    """Return the exact hard publication-gate blocker; None means pass."""
+    if r.get("degraded") and not ALLOW_DEGRADED_SOURCE: return "مصدر Futures احتياطي غير مسموح"
+    if r.get("entry_ok") is False: return "الدخول غير صالح/تجاوز حد الانحراف"
     v=vol24_usdt(r["sym"])
-    if v is None or v<MIN_SIGNAL_VOL_USDT: return False
-    return True
+    if v is None: return "حجم Futures خلال 24h غير متاح"
+    if v<MIN_SIGNAL_VOL_USDT: return f"حجم Futures أقل من ${MIN_SIGNAL_VOL_USDT:,.0f}"
+    return None
+
+def _publishable(r):
+    """Hard publication gates: linear Futures source, >=$50k 24h volume, and valid entry."""
+    return _publish_block_reason(r) is None
+
+def _autopost_scan_universe(limit=500):
+    """Same Futures-only universe and +/-10% mover priority for live autopost and read-only /diag."""
+    base=trend_universe(500)
+    try:
+        gainers,losers=get_top_movers()
+        mover_rows=[x for x in (gainers+losers)
+                    if abs(float(x.get("change",0) or 0))>=DAILY_MIN_CHANGE
+                    and float(x.get("volume",0) or 0)>=DAILY_MIN_VOLUME]
+    except Exception as ex:
+        log.warning("daily Futures movers unavailable: %s",ex); mover_rows=[]
+    mover_change={str(x["symbol"]).upper():float(x.get("change",0) or 0) for x in mover_rows}
+    symbols=list(dict.fromkeys([str(x["symbol"]).upper() for x in mover_rows]+[str(x).upper() for x in base]))
+    return symbols[:max(1,int(limit))],mover_change,mover_rows
 
 async def run_autopost(bot):
     log.info("run_autopost: بدء المسح")
-    # Daily momentum first: add +/-10% Futures/market movers to the normal universe,
-    # then keep the ordinary 4H LONG/SHORT signal engine and all entry/SL protections.
-    syms=await asyncio.to_thread(trend_universe,500)
-    try:
-        gainers,losers=await asyncio.to_thread(get_top_movers)
-        mover_rows=[x for x in (gainers+losers) if abs(float(x.get("change",0) or 0))>=DAILY_MIN_CHANGE
-                    and float(x.get("volume",0) or 0)>=DAILY_MIN_VOLUME]
-    except Exception as _ex:
-        log.warning("daily movers unavailable: %s",_ex); mover_rows=[]
-    mover_change={str(x["symbol"]).upper():float(x.get("change",0) or 0) for x in mover_rows}
-    scan_syms=list(dict.fromkeys([str(x["symbol"]).upper() for x in mover_rows]+list(syms)))[:500]
-    log.info("run_autopost: scan=%d | movers(+/-10%%)=%d",len(scan_syms),len(mover_rows))
+    # Daily Futures momentum first: +10% gainers receive priority; -10% movers remain visible for SHORT setups.
+    scan_syms,mover_change,mover_rows=await asyncio.to_thread(_autopost_scan_universe,500)
+    log.info("run_autopost: Futures scan=%d | movers(+/-10%%)=%d | volume_floor=$%.0f",len(scan_syms),len(mover_rows),MIN_SIGNAL_VOL_USDT)
     results=await asyncio.to_thread(scan_sync,scan_syms)
     # Publish confirmed setups and C-grade forming alerts; C alerts are clearly marked as watch/higher-risk.
     cands=[r for r in results if (r.get("opportunity") or (ALLOW_C_POSTS and _sys_forming(r))) and _grade_ok(r["grade"])
@@ -4172,7 +4204,11 @@ async def run_autopost(bot):
             direction="صاعد" if ch>0 else "هابط"
             r.setdefault("reasons",[]).append(f"زخم يومي: تغير 24 ساعة {ch:+.2f}% ({direction})")
         try: tier,sent,ok,_r=await dispatch_signal(bot,r,admin_copy=False)
-        except Exception: continue
+        except Exception as ex:
+            log.exception("autopost dispatch exception %s: %s",r.get("sym"),ex)
+            continue
+        if not ok:
+            log.warning("autopost not sent %s %s grade=%s tier=%s sent=%s | check channel IDs / Telegram permissions",r.get("sym"),"LONG" if int(r.get("side",1))>0 else "SHORT",r.get("grade"),tier,sent)
         if ok:
             posted+=1
             if tier in ("vip","both"): vip_n+=1
@@ -5747,55 +5783,92 @@ async def cmd_neon(update,ctx):
 @admin_only
 @admin_only
 async def cmd_diag(update,ctx):
-    """/diag [N] — READ-ONLY diagnosis: why are there no posts? Scans top N coins and tallies the rejection reasons. Never posts anything."""
+    "/diag [N] — READ-ONLY: mirrors the live Futures scan and counts every publication/posting gate. Never publishes."
     try: n=min(max(int(ctx.args[0]) if ctx.args else 60,10),200)
-    except ValueError: n=60
-    wait=await update.message.reply_text(f"⏳ تشخيص بدون نشر · {n} عملة...")
+    except (ValueError,TypeError): n=60
+    wait=await update.message.reply_text(f"⏳ تشخيص مسار النشر الحقيقي بدون نشر · حتى {n} عملة...")
     try:
-        syms=await asyncio.to_thread(trend_universe,n)
-        results=await asyncio.to_thread(scan_sync,syms[:n])
-        total=len(results); opp=sum(1 for r in results if r.get("opportunity"))
-        forming=sum(1 for r in results if (not r.get("opportunity")) and _sys_forming(r))
-        drift_cancel=sum(1 for r in results if any("الإشارة ملغاة" in w for w in (r.get("warnings") or [])))
-        too_wide=sum(1 for r in results if any("وقف" in w and ("واسع" in w or "عريض" in w) for w in (r.get("warnings") or [])))
-        grades={}
-        for r in results: grades[r.get("grade","?")]=grades.get(r.get("grade","?"),0)+1
-        conds={}
+        syms,mover_change,mover_rows=await asyncio.to_thread(_autopost_scan_universe,n)
+        results=await asyncio.to_thread(scan_sync,syms)
+        active=active_signals()
+        confirmed=sum(1 for r in results if r.get("opportunity"))
+        forming=sum(1 for r in results if _sys_forming(r))
+        grades={}; conds={}; warnings={}; blocks={}
         for r in results:
-            c=int((r.get("factor_scores") or {}).get("conds_met",0)); conds[c]=conds.get(c,0)+1
-        bl={}
-        for r in results:
-            if r.get("opportunity"): continue
-            for w in (r.get("warnings") or [])[:2]:
-                key=w.split(":")[0][:60]; bl[key]=bl.get(key,0)+1
-        top_bl=sorted(bl.items(),key=lambda kv:-kv[1])[:5]
-        bin_ok=bool(_VOL_CACHE["m"])
-        bin_code="—"
-        if not bin_ok:
-            bin_ok=bool(await asyncio.to_thread(binance_futures_all_tickers))
+            g=r.get("grade","?"); grades[g]=grades.get(g,0)+1
+            fs=r.get("factor_scores") or {}; c=int(fs.get("conds_met",0)); total=int(fs.get("conds_total",4) or 4)
+            key=f"{c}/{total}"; conds[key]=conds.get(key,0)+1
+            for w in (r.get("warnings") or []):
+                k=str(w).split(":")[0][:75]; warnings[k]=warnings.get(k,0)+1
+        # Match the exact candidate expression used by run_autopost.
+        raw=[r for r in results if (r.get("opportunity") or (ALLOW_C_POSTS and _sys_forming(r))) and _grade_ok(r.get("grade","C"))]
+        excluded=[r for r in raw if r.get("sym") in WEAK_COINS or r.get("sym") in EXCLUDE_TICKERS]
+        eligible=[r for r in raw if r.get("sym") not in WEAK_COINS and r.get("sym") not in EXCLUDE_TICKERS]
+        pub_ok=[]; post_ok=[]; route_ok=[]
+        for r in eligible:
+            why=_publish_block_reason(r)
+            if why:
+                blocks[why]=blocks.get(why,0)+1
+                continue
+            pub_ok.append(r)
+            why=_post_block_reason(r,active)
+            if why:
+                blocks[why]=blocks.get(why,0)+1
+                continue
+            post_ok.append(r)
+            tier=route_tier(r)
+            if tier in ("free","both") and not CHANNEL_ID:
+                blocks["قناة FREE غير مضبوطة (CHANNEL_ID فارغ)"]=blocks.get("قناة FREE غير مضبوطة (CHANNEL_ID فارغ)",0)+1
+                continue
+            if tier in ("vip","both") and not VIP_CHANNEL_ID and tier=="vip":
+                blocks["قناة VIP غير مضبوطة (VIP_CHANNEL_ID فارغ)"]=blocks.get("قناة VIP غير مضبوطة (VIP_CHANNEL_ID فارغ)",0)+1
+                continue
+            if tier=="vip" and day_counter("vip")>=VIP_MAX_PER_DAY:
+                blocks["بلغ الحد اليومي VIP"]=blocks.get("بلغ الحد اليومي VIP",0)+1; continue
+            if tier=="free" and day_counter("free")>=FREE_MAX_PER_DAY:
+                blocks["بلغ الحد اليومي FREE"]=blocks.get("بلغ الحد اليومي FREE",0)+1; continue
+            route_ok.append(r)
+        # API health: Binance may be geo-blocked; OKX/Futures fallbacks must still provide linear swaps.
         try:
-            _r=await asyncio.to_thread(lambda: requests.get(f"{BINANCE_FAPI_BASE}/fapi/v1/ping",timeout=10))
-            bin_code=str(_r.status_code)
-        except Exception as _e:
-            bin_code=type(_e).__name__
-        okx_ok=bool(await asyncio.to_thread(okx_swap_volumes))
-        cand=[r for r in results if (r.get("opportunity") or _sys_forming(r)) and _grade_ok(r["grade"])]
-        pub_block=sum(1 for r in cand if not _publishable(r))
-        lines=[f"🔬 تشخيص (بدون نشر) · {total} عملة",
-               f"🌐 حجم السيولة: Binance {'✅' if bin_ok else '❌ محجوب'} (ping: {bin_code}) · OKX {'✅' if okx_ok else '❌'}",
-               f"🧱 مرشحون للنشر: {len(cand)} · محجوبون ببوابة السيولة/الدخول: {pub_block}",
-               f"✅ إشارات مؤكدة: {opp}",
-               f"🔮 قيد التكوّن (2/4+): {forming}",
-               f"🚫 ملغاة بسبب الدخول/drift: {drift_cancel}",
-               f"📏 وقف واسع يتجاوز الحد: {too_wide}",
-               "",
-               "توزيع الشروط المتحققة (من 4): "+" · ".join(f"{k}/4:{v}" for k,v in sorted(conds.items())),
-               "توزيع الدرجات: "+" · ".join(f"{k}:{v}" for k,v in sorted(grades.items())),
-               ""]
-        lines+=["أكثر أسباب الرفض:"]+[f"• {k} ({v})" for k,v in top_bl] if top_bl else ["أسباب الرفض: لا شيء مسجّل"]
-        await wait.edit_text("\n".join(lines)[:4000])
+            pr=await asyncio.to_thread(lambda: requests.get(f"{BINANCE_FAPI_BASE}/fapi/v1/ping",timeout=8))
+            bin_code=str(pr.status_code)
+        except Exception as ex: bin_code=type(ex).__name__
+        try: okx_vol=await asyncio.to_thread(okx_swap_volumes)
+        except Exception: okx_vol=None
+        try: fallback_rows=sum(len(_linear_futures_ticker_rows(eid,opt)) for _lbl,eid,opt in _V10_FUTURE_EXCHANGES)
+        except Exception: fallback_rows=0
+        top_warn=sorted(warnings.items(),key=lambda kv:-kv[1])[:4]
+        top_blocks=sorted(blocks.items(),key=lambda kv:-kv[1])[:7]
+        side_counts={"LONG":sum(1 for r in results if int(r.get("side",0))==1),"SHORT":sum(1 for r in results if int(r.get("side",0))==-1)}
+        lines=[
+            f"🔬 تشخيص مسار النشر · {len(results)}/{len(syms)} عملة محللة (بدون نشر)",
+            f"🌐 Binance FAPI: HTTP {bin_code} · OKX Futures volumes: {'✅' if okx_vol else '❌'} · عقود احتياطية المقروءة: {fallback_rows}",
+            f"📏 حد الحجم الموحد: ${MIN_SIGNAL_VOL_USDT:,.0f} / 24h Futures · محركات الحركة: ±{DAILY_MIN_CHANGE:.0f}% مع حجم ≥ ${DAILY_MIN_VOLUME:,.0f}",
+            f"🔥 عملات الحركة اليومية: {len(mover_rows)} · أولوية +10% للـLONG و-10% للـSHORT",
+            f"🧭 اتجاهات التحليل: LONG {side_counts['LONG']} · SHORT {side_counts['SHORT']}",
+            f"🎯 فرص مؤكدة: {confirmed} · قيد التكوّن: {forming} · درجة C مسموحة: {'نعم' if ALLOW_C_POSTS else 'لا'}",
+            f"🧱 مرشحو منطق الإشارة: {len(raw)} · مستبعدون بقائمة الحظر: {len(excluded)}",
+            f"💧 اجتازوا بوابة البيانات/الحجم/الدخول: {len(pub_ok)} من {len(eligible)}",
+            f"📨 اجتازوا منع التكرار/الانتهاء/حد الصفقات: {len(post_ok)} من {len(pub_ok)}",
+            f"📣 مؤهلون للنشر قبل سقف الدورة: {len(route_ok)} · قناة FREE {'مضبوطة' if CHANNEL_ID else 'غير مضبوطة'} · VIP {'مضبوطة' if VIP_CHANNEL_ID else 'غير مضبوطة'}",
+            f"📦 الإشارات المفتوحة: {len(active)}/{MAX_OPEN} · حدود الدورة VIP {VIP_POSTS_PER_CYCLE}/FREE {FREE_POSTS_PER_CYCLE} · اليوم VIP {day_counter('vip')}/{VIP_MAX_PER_DAY} FREE {day_counter('free')}/{FREE_MAX_PER_DAY}",
+            "",
+            "توزيع الشروط: "+(" · ".join(f"{k}:{v}" for k,v in sorted(conds.items())) or "—"),
+            "توزيع الدرجات: "+(" · ".join(f"{k}:{v}" for k,v in sorted(grades.items())) or "—"),
+        ]
+        if top_blocks:
+            lines += ["", "🚫 أسباب المنع الفعلية:"]+[f"• {k} ({v})" for k,v in top_blocks]
+        if top_warn:
+            lines += ["", "⚠️ ملاحظات التحليل (ليست كلها بوابات نشر):"]+[f"• {k} ({v})" for k,v in top_warn]
+        if route_ok:
+            samples=[]
+            for r in route_ok[:8]:
+                ch=mover_change.get(str(r.get("sym","")).upper())
+                samples.append(f"{r.get('sym')} {'LONG' if int(r.get('side',1))>0 else 'SHORT'} C{(' '+format(ch,'+.1f')+'%') if ch is not None else ''}")
+            lines += ["", "✅ أمثلة جاهزة: "+" · ".join(samples)]
+        await wait.edit_text("\n".join(lines)[:3900])
     except Exception as e:
-        log.exception("diag"); await wait.edit_text(f"⚠️ {type(e).__name__}: {str(e)[:150]}")
+        log.exception("diag"); await wait.edit_text(f"⚠️ {type(e).__name__}: {str(e)[:180]}")
 
 async def cmd_forcepost(update,ctx):
     wait=await update.message.reply_text("⏳ جارٍ المسح والنشر...")
@@ -7243,7 +7316,7 @@ def spot_opportunities(limit=12):
     for x in rows:
         try:
             sym=x["symbol"]; price=float(x["price"]); vol=float(x["volume"])
-            if sym in STABLES or sym in EXCLUDE_TICKERS or sym in DAILY_EXCLUDE or price<=0 or vol<1_000_000: continue
+            if sym in STABLES or sym in EXCLUDE_TICKERS or sym in DAILY_EXCLUDE or price<=0 or vol<MIN_SIGNAL_VOL_USDT: continue
             candidates.append((vol,sym,float(x.get("change",0))))
         except Exception: continue
     candidates.sort(reverse=True)
