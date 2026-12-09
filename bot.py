@@ -767,30 +767,35 @@ def get_candles(sym,tf,bars=450,ttl=CANDLE_TTL,min_bars=MIN_BARS,binance_only=Fa
 
 _price_cache={}
 def live_price(sym,source="binance_fut"):
+    """Return (price, actual Futures venue), failing over from the trade's current venue."""
     source=normalize_futures_source(source)
-    cache_key=(sym,source)
     if len(_price_cache)>400: _price_cache.clear()
-    hit=_price_cache.get(cache_key)
-    if hit and time.time()-hit[0]<PRICE_TTL: return hit[1],hit[2]
-    try:
-        if source in ("binance_fut","binance_usdm"):
-            t=binance_futures_ticker(sym)
-            price=float(t["last"]) if t else 0.0
-        else:
-            venue=source[:-len("_linear_swap")]
-            match=next(((eid,opts) for label,eid,opts in _V10_FUTURE_EXCHANGES if label==venue),None)
-            if not match: return None,None
-            exchange_id,options=match
-            ex=_v10_get_futures_exchange(exchange_id,options)
-            market_symbol=_v10_linear_swap_symbol(ex,sym)
-            with _v10_futures_locks[exchange_id]:
-                ticker=ex.fetch_ticker(market_symbol)
-            price=float(ticker.get("last") or ticker.get("close") or 0.0)
-        if price>0:
-            _price_cache[cache_key]=(time.time(),price,source)
-            return price,source
-    except Exception as _ex:
-        log.debug("Futures live price %s via %s: %s",sym,source,_ex)
+    candidates=[source]
+    if source not in ("binance_fut","binance_usdm"): candidates.append("binance_fut")
+    candidates += [f"{label}_linear_swap" for label,_,_ in _V10_FUTURE_EXCHANGES if f"{label}_linear_swap" not in candidates]
+    for venue_source in candidates:
+        cache_key=(sym,venue_source)
+        hit=_price_cache.get(cache_key)
+        if hit and time.time()-hit[0]<PRICE_TTL: return hit[1],hit[2]
+        try:
+            if venue_source in ("binance_fut","binance_usdm"):
+                t=binance_futures_ticker(sym)
+                price=float(t["last"]) if t else 0.0
+            else:
+                venue=venue_source[:-len("_linear_swap")]
+                match=next(((eid,opts) for label,eid,opts in _V10_FUTURE_EXCHANGES if label==venue),None)
+                if not match: continue
+                exchange_id,options=match
+                ex=_v10_get_futures_exchange(exchange_id,options)
+                market_symbol=_v10_linear_swap_symbol(ex,sym)
+                with _v10_futures_locks[exchange_id]: ticker=ex.fetch_ticker(market_symbol)
+                price=float(ticker.get("last") or ticker.get("close") or 0.0)
+            if price>0:
+                _price_cache[cache_key]=(time.time(),price,venue_source)
+                if venue_source != source: log.warning("Futures price failover %s: %s -> %s",sym,source,venue_source)
+                return price,venue_source
+        except Exception as _ex:
+            log.debug("Futures live price %s via %s: %s",sym,venue_source,_ex)
     return None,None
 
 def all_prices(sym):
@@ -2589,6 +2594,12 @@ def check_signals_sync():
                     remaining.append(p)
                     continue
                 mark,mark_source=live_price(coin,source)
+                if mark and mark_source and mark_source != source:
+                    source=normalize_futures_source(mark_source)
+                    with store.lock:
+                        if p.get("state") in ("pending","open"):
+                            p["source"]=source
+                            store.save("signals")
                 if not mark:
                     mark=float(p.get("last_mark") or p.get("fill") or p.get("entry") or 0.0)
                     mark_source="last_known_mark" if p.get("last_mark") else "entry_fallback"
@@ -2609,7 +2620,14 @@ def check_signals_sync():
             continue
         try:
             raw=get_candles(coin,tf,450,min_bars=60,preferred_source=source)
+            actual_source=normalize_futures_source(raw.attrs.get("source",source))
             d=add_indicators(raw,100)
+            if actual_source != source:
+                log.warning("Tracked trade Futures failover %s %s: %s -> %s",coin,tf,source,actual_source)
+                with store.lock:
+                    for p in remaining:
+                        if p.get("state") in ("pending","open"): p["source"]=actual_source
+                    store.save("signals")
         except Exception:
             log.exception("signal candles unavailable for %s %s",coin,tf)
             continue
@@ -4578,15 +4596,18 @@ def v10_futures_history(sym, tf, bars, preferred_source=None, minimum_override=N
     minimum = max(1,int(minimum_override)) if minimum_override is not None else {"4h": 210, "1h": 205, "15m": 60}.get(tf, 60)
     preferred_source=normalize_futures_source(preferred_source) if preferred_source else None
     if preferred_source is None or preferred_source in ("binance_fut","binance_usdm"):
-        rows = binance_futures_klines_long(sym, tf, bars)
-        if rows and len(rows) >= minimum:
-            return rows, "binance_usdm"
+        try: rows = binance_futures_klines_long(sym, tf, bars)
+        except Exception as ex:
+            rows = None
+            errors.append(f"binance: {type(ex).__name__}: {str(ex)[:100]}")
+        if rows and len(rows) >= minimum: return rows, "binance_usdm"
         errors.append(f"binance: only {len(rows or [])}/{minimum} minimum bars")
-        if preferred_source in ("binance_fut","binance_usdm"):
-            raise NoData(f"{sym}: pinned Binance Futures history unavailable for {tf}")
-    for label, exchange_id, options in _V10_FUTURE_EXCHANGES:
-        if preferred_source and preferred_source != f"{label}_linear_swap":
-            continue
+    # Prefer the trade's current venue, then fail over through the existing Futures list.
+    exchanges=list(_V10_FUTURE_EXCHANGES)
+    if preferred_source and preferred_source.endswith("_linear_swap"):
+        preferred_label=preferred_source[:-len("_linear_swap")]
+        exchanges.sort(key=lambda item: item[0] != preferred_label)
+    for label, exchange_id, options in exchanges:
         try:
             rows, _source = _v10_fetch_ccxt_futures_long(exchange_id, sym, tf, bars, options)
             if rows and len(rows) >= minimum:
