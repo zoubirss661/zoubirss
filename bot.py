@@ -4058,7 +4058,8 @@ def okx_swap_volumes():
         for t in (r.json().get("data") or []):
             inst=str(t.get("instId",""))
             if not inst.endswith("-USDT-SWAP"): continue
-            out[inst.split("-")[0].upper()]=float(t.get("volCcy24h") or 0)
+            # OKX SWAP: volCcy24h is in BASE currency (coins); convert to USDT so it matches MIN_SIGNAL_VOL_USDT's unit
+            out[inst.split("-")[0].upper()]=float(t.get("volCcy24h") or 0)*float(t.get("last") or 0)
         if out: _OKX_VOL_CACHE.update(t=time.time(),m=out)
         return out or _OKX_VOL_CACHE["m"] or None
     except Exception:
@@ -5697,13 +5698,20 @@ async def cmd_diag(update,ctx):
             for w in (r.get("warnings") or [])[:2]:
                 key=w.split(":")[0][:60]; bl[key]=bl.get(key,0)+1
         top_bl=sorted(bl.items(),key=lambda kv:-kv[1])[:5]
-        bin_ok=_VOL_CACHE["m"] and len(_VOL_CACHE["m"])>0
-        if not bin_ok: bin_ok=bool(await asyncio.to_thread(binance_futures_all_tickers))
+        bin_ok=bool(_VOL_CACHE["m"])
+        bin_code="—"
+        if not bin_ok:
+            bin_ok=bool(await asyncio.to_thread(binance_futures_all_tickers))
+        try:
+            _r=await asyncio.to_thread(lambda: requests.get(f"{BINANCE_FAPI_BASE}/fapi/v1/ping",timeout=10))
+            bin_code=str(_r.status_code)
+        except Exception as _e:
+            bin_code=type(_e).__name__
         okx_ok=bool(await asyncio.to_thread(okx_swap_volumes))
         cand=[r for r in results if (r.get("opportunity") or _sys_forming(r)) and _grade_ok(r["grade"])]
         pub_block=sum(1 for r in cand if not _publishable(r))
         lines=[f"🔬 تشخيص (بدون نشر) · {total} عملة",
-               f"🌐 حجم السيولة: Binance {'✅' if bin_ok else '❌ محجوب'} · OKX {'✅' if okx_ok else '❌'}",
+               f"🌐 حجم السيولة: Binance {'✅' if bin_ok else '❌ محجوب'} (ping: {bin_code}) · OKX {'✅' if okx_ok else '❌'}",
                f"🧱 مرشحون للنشر: {len(cand)} · محجوبون ببوابة السيولة/الدخول: {pub_block}",
                f"✅ إشارات مؤكدة: {opp}",
                f"🔮 قيد التكوّن (2/4+): {forming}",
