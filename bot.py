@@ -1,4 +1,4 @@
-import os, io, re, json, time, asyncio, logging, threading, functools, hashlib, hmac
+ import os, io, re, json, time, asyncio, logging, threading, functools, hashlib, hmac
 import datetime as dt
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np, pandas as pd, requests, ccxt, matplotlib
@@ -4047,12 +4047,34 @@ def _sent_ok(sent,prefix):
 def _grade_ok(g): return g in ("A+","A","B") or (g=="C" and ALLOW_C_POSTS)
 
 _VOL_CACHE={"t":0.0,"m":{}}
+_OKX_VOL_CACHE={"t":0.0,"m":{}}
+def okx_swap_volumes():
+    """FALLBACK 24h USDT-margined swap volume from OKX public tickers (cached 10 min). Used when Binance is unreachable from the host (HTTP 403/451 geo-blocks are common on cloud IPs)."""
+    if time.time()-_OKX_VOL_CACHE["t"]>600 and _OKX_VOL_CACHE["m"]: return _OKX_VOL_CACHE["m"]
+    try:
+        r=requests.get("https://www.okx.com/api/v5/market/tickers",params={"instType":"SWAP"},timeout=15)
+        if r.status_code!=200: return _OKX_VOL_CACHE["m"] or None
+        out={}
+        for t in (r.json().get("data") or []):
+            inst=str(t.get("instId",""))
+            if not inst.endswith("-USDT-SWAP"): continue
+            out[inst.split("-")[0].upper()]=float(t.get("volCcy24h") or 0)
+        if out: _OKX_VOL_CACHE.update(t=time.time(),m=out)
+        return out or _OKX_VOL_CACHE["m"] or None
+    except Exception:
+        return _OKX_VOL_CACHE["m"] or None
+
 def vol24_usdt(sym):
-    """24h USDT-M futures quote volume from Binance (cached 10 min). None = unknown."""
+    """24h USDT-M futures quote volume (cached 10 min). Primary: Binance. Fallback: OKX (so a Binance geo-block no longer silently blocks every publication). None = unknown on both."""
+    base=str(sym).upper().split("/")[0]
     if time.time()-_VOL_CACHE["t"]>600 or not _VOL_CACHE["m"]:
         rows=binance_futures_all_tickers()
         if rows: _VOL_CACHE.update(t=time.time(),m={x["symbol"].upper():float(x["volume"]) for x in rows})
-    return _VOL_CACHE["m"].get(str(sym).upper().split("/")[0])
+    v=_VOL_CACHE["m"].get(base)
+    if v is None:
+        okx=okx_swap_volumes()
+        if okx: v=okx.get(base)
+    return v
 
 def _publishable(r):
     """Hard publication gates beyond the signal rules: real Binance futures data, enough liquidity, entry not already invalidated/chased."""
@@ -5675,7 +5697,14 @@ async def cmd_diag(update,ctx):
             for w in (r.get("warnings") or [])[:2]:
                 key=w.split(":")[0][:60]; bl[key]=bl.get(key,0)+1
         top_bl=sorted(bl.items(),key=lambda kv:-kv[1])[:5]
+        bin_ok=_VOL_CACHE["m"] and len(_VOL_CACHE["m"])>0
+        if not bin_ok: bin_ok=bool(await asyncio.to_thread(binance_futures_all_tickers))
+        okx_ok=bool(await asyncio.to_thread(okx_swap_volumes))
+        cand=[r for r in results if (r.get("opportunity") or _sys_forming(r)) and _grade_ok(r["grade"])]
+        pub_block=sum(1 for r in cand if not _publishable(r))
         lines=[f"🔬 تشخيص (بدون نشر) · {total} عملة",
+               f"🌐 حجم السيولة: Binance {'✅' if bin_ok else '❌ محجوب'} · OKX {'✅' if okx_ok else '❌'}",
+               f"🧱 مرشحون للنشر: {len(cand)} · محجوبون ببوابة السيولة/الدخول: {pub_block}",
                f"✅ إشارات مؤكدة: {opp}",
                f"🔮 قيد التكوّن (2/4+): {forming}",
                f"🚫 ملغاة بسبب الدخول/drift: {drift_cancel}",
