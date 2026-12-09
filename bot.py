@@ -216,7 +216,7 @@ FEE, SLIP = 0.0008, 0.0005
 TF_MS = {"15m":900_000,"30m":1_800_000,"1h":3_600_000,"4h":14_400_000,"1d":86_400_000}
 CANDLE_TTL, PRICE_TTL = 180, 45
 MIN_BARS = 215; CHART_BARS = 90; SCAN_WORKERS = 4; MAX_OPEN = 100
-VIP_POSTS_PER_CYCLE = _int("VIP_POSTS_PER_CYCLE",2); FREE_POSTS_PER_CYCLE = _int("FREE_POSTS_PER_CYCLE",3); FREE_MAX_PER_DAY = _int("FREE_MAX_PER_DAY",12); VIP_MAX_PER_DAY = _int("VIP_MAX_PER_DAY",7)   # daily ceilings: VIP up to 5 trades, FREE up to 12 posts
+VIP_POSTS_PER_CYCLE=3; FREE_POSTS_PER_CYCLE=5; FREE_MAX_PER_DAY=15; VIP_MAX_PER_DAY=10  # fixed in code: no Railway Variables required
 CYCLE_AUTOPOST=900; CYCLE_SHORT_FREE=14400; CYCLE_MARKET_SUMMARY=16200
 CYCLE_PREDICT=1800; CYCLE_ALPHA_SUMMARY=14400; CYCLE_BOTTOMS_AUTO=21600   # tightened from 4h to 30min per owner request: catch forming setups sooner, closer to real-time
 CYCLE_GOLDEN=18000; CYCLE_PROMO=604800; CROSS_CHECK_INTERVAL=3600
@@ -224,25 +224,25 @@ SMART_PROFIT_DAYS=99; SMART_MAX_AGE_DAYS=99; SMART_FORCE_DAYS=99   # live-only e
 SMART_FILL_TRIGGER=0.8; CLEANUP_EVERY_CYCLES=12
 BE_OFFSET_R=0.05; TRAIL_ATR=2.0; MAX_HOLD_HOURS=96; MAX_HOLD=24   # hard cap: 96 hours (24 x 4H bars)
 HARD_MAX_HOLD_HOURS=96      # no trade may live longer than this (enforced in _sys_clean, new_trade and the tracker)
-ALLOW_TREND_MODE=_e("ALLOW_TREND_MODE","0")=="1"   # daily trend plan has NO time cap (median hold ~14 days): disabled unless explicitly enabled
-MIN_SIGNAL_VOL_USDT=float(_e("MIN_SIGNAL_VOL_USDT","30000000"))   # 24h quote volume floor: thin coins (pump/dump prone) are never published
-ALLOW_DEGRADED_SOURCE=_e("ALLOW_DEGRADED_SOURCE","0")=="1"        # signals whose candles come from a non-Binance venue are withheld unless enabled
+ALLOW_TREND_MODE=False  # keep unlimited multi-week trend mode OFF; daily trend is used for ranking while trade alerts remain capped at 96h
+MIN_SIGNAL_VOL_USDT=50_000.0  # minimum 24h USDT-M Futures quote volume requested by owner
+ALLOW_DEGRADED_SOURCE=True  # allow verified linear-Futures fallback venues; spot candles remain blocked
 DRIFT_AGAINST_ATR=0.8; DRIFT_CHASE_ATR=1.1                        # price vs signal-bar close, in 4H ATR: moved against us / already ran in our direction (relaxed: fewer valid signals were being cancelled by small drift)
-SIGNAL_MAX_AGE_MIN=_int("SIGNAL_MAX_AGE_MIN",90)   # a 4H signal is published only within this many minutes after its bar closed (live entry ~ backtest entry at next open)
+SIGNAL_MAX_AGE_MIN=210  # allow a valid 4H setup to be published during most of the next 4H candle; drift/entry checks still apply
 
 # ===== Ryma v10: single source of truth (live signals, radars, tracking and /bt all read THESE numbers) =====
 V10_RR=(1.0,1.7,2.6,3.8); V10_FRACS=(0.35,0.30,0.20,0.15)      # targets in R and the share closed at each
 V10_ATR_MULT=1.6; V10_RISK_MIN_PCT=0.0035; V10_RISK_MAX_PCT=0.025  # stop = 1.6*ATR(15m) clamped to 0.35%..2.5%
 V10_EXEC_TF="15m"; V10_MAX_HOLD_BARS=384                          # 384 x 15m = 96 hours maximum
 # ===== SYS: independent LONG / SHORT systems (research files systems.py / final_systems.py) =====
-SYS_TF="4h"; SYS_MIN_BARS=320; SYS_FETCH_BARS=450; SYS_RVOL_MIN=1.5
-SYS_CFG={1:dict(name="L_vol_break",stop=4.0,trail=5.0,vol=0.30,weak={"LTC","DOT"}),
-         -1:dict(name="S_keltner",stop=3.0,trail=4.0,vol=0.50,weak={"TRX"})}
+SYS_TF="4h"; SYS_MIN_BARS=320; SYS_FETCH_BARS=450; SYS_RVOL_MIN=1.2
+SYS_CFG={1:dict(name="L_vol_break",stop=4.0,trail=5.0,vol=0.20,weak={"LTC","DOT"}),
+         -1:dict(name="S_keltner",stop=3.0,trail=4.0,vol=0.30,weak={"TRX"})}
 SYS_MARGIN_PCT=0.10          # every trade uses 10% of capital as margin
 SYS_LEV_MAX=20               # absolute leverage ceiling
 SYS_LIQ_FRAC=0.6             # stop must sit within 60% of the liquidation distance (1/lev)
 SYS_REF_ATR=(1.0,2.0,3.0,4.0)  # informational reference levels in 4H ATR units (swing exits by trailing stop, no fixed target)
-SYS_DEFAULTS=dict(lev=3,cap_h=96,long=True,short=True,mode="dyn",stop_k=1.2,tp_k=1.0,long_engine="vol_break",short_engine="keltner",regime="off")   # default = daily LONG trend (the only plan that held on your data); swing/scalp stay selectable
+SYS_DEFAULTS=dict(lev=3,cap_h=96,long=True,short=True,mode="dyn",stop_k=1.2,tp_k=1.0,long_engine="vol_break",short_engine="keltner",regime="off")   # default = dynamic 4H LONG/SHORT alerts; daily trend is a priority filter, max hold remains 96h
 # ===== RC8 dynamic exit plan ("dyn"): stop from structure+ATR, 4 real targets, BE after TP1, trailing after TP2, 96h cap =====
 DYN_STOP_ATR=(1.8,2.8)       # initial stop distance clamp in 4H ATR (widened from 1.5-2.5: backtest showed 839/2216 trades = 37.9% hit the hard stop outright — a large share look like normal-volatility noise catching a too-tight stop, not a wrong direction)
 DYN_STOP_PCT=(0.025,0.065)   # ...and never tighter than 2.5% nor (unless the ATR distance itself is wider) wider than 6.5% of price
@@ -280,7 +280,7 @@ SCALP_FRACS=(0.40,0.30,0.20,0.10)   # share of the position closed at each targe
 SCALP_STOP_PCT=(0.25,3.0)           # stop distance clamp, % of price
 SCALP_BE_R=0.05
 FUNDING_8H=0.0001                                                # funding estimate charged per 8h held (live + /bt)
-ALLOW_C_POSTS=_e("ALLOW_C_POSTS","1")=="1"                      # grade C = radar-quality (no confirmed breakout): now enabled by default per owner request, always published with its own "higher risk / watch" disclaimer. Set the Railway variable ALLOW_C_POSTS=0 to turn this back off without a code change.
+ALLOW_C_POSTS=True  # publish grade-C forming/watch alerts with an explicit higher-risk disclaimer
 FREE_TP_COUNT=4; VIP_TP_COUNT=4                                  # RC8: FREE and VIP both get all 4 targets (trimming changed the tracked trade)
 VIP_B_PER_DAY=_int("VIP_B_PER_DAY",0); VIP_B_MIN_SCORE=_int("VIP_B_MIN_SCORE",7)   # best B setups are ALSO sent to VIP (4 targets)
 VIP_RESULTS_IN_FREE=_e("VIP_RESULTS_IN_FREE","1")=="1"         # mirror VIP results (wins AND losses) into FREE as teasers
@@ -304,7 +304,7 @@ SR_LOOKBACK=50; SR_MERGE_PCT=0.5
 FIB_LEVELS=[0.236,0.382,0.5,0.618,0.786,1.272,1.618]
 MACD_FAST,MACD_SLOW,MACD_SIGNAL=12,26,9
 DAILY_LONGS=2; DAILY_SHORTS=2; DAILY_TP_COUNT=4; DAILY_TOP_N=20
-DAILY_MIN_CHANGE=12.0; DAILY_MIN_VOLUME=5_000_000
+DAILY_MIN_CHANGE=10.0; DAILY_MIN_VOLUME=50_000  # 24h movers: start monitoring from +/-10% with >=$50k quote volume
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("ryma")
@@ -1805,8 +1805,8 @@ def _ai_usage_write(state):
 
 
 # ===================== Ryma SYS: independent LONG / SHORT systems (4H futures) =====================
-# LONG  = L_vol_break : close>EMA200 & close>Donchian20(prev) & RVOL>1.5 & ATR-rank>=0.30
-# SHORT = S_keltner   : close<EMA200 & EMA50<EMA200 & close<(SMA20-2*ATR14) & ATR-rank>=0.50
+# LONG  = L_vol_break : close>EMA200 & close>Donchian20(prev) & RVOL>1.2 & ATR-rank>=0.20
+# SHORT = S_keltner   : close<EMA200 & EMA50<EMA200 & close<(SMA20-2*ATR14) & ATR-rank>=0.30
 # Signal on a CLOSED 4H bar -> entry next bar. No take-profit: exit = hard stop then ATR trailing stop (+ optional time cap).
 # ONE implementation used by: live analysis, radars, tracking, and /bt (sys_replay).
 def sys_add_ind(df):
@@ -2273,7 +2273,7 @@ def analyze(sym):
     df=add_indicators(df_raw,100)
     df_d=None
     try:
-        daily_frame=get_candles(sym,"1d",260,ttl=300,min_bars=100)
+        daily_frame=get_candles(sym,"1d",260,ttl=300,min_bars=100,preferred_source=source)
         if _futures_venue(daily_frame.attrs.get("source","unknown"))==_futures_venue(source): df_d=daily_frame
     except Exception as ex: log.debug("daily Futures context unavailable %s: %s",sym,ex)
     try: deriv=derivatives_snapshot(sym)
@@ -4084,7 +4084,7 @@ def okx_swap_volumes():
         return _OKX_VOL_CACHE["m"] or None
 
 def vol24_usdt(sym):
-    """24h USDT-M futures quote volume (cached 10 min). Primary: Binance. Fallback: OKX (so a Binance geo-block no longer silently blocks every publication). None = unknown on both."""
+    """24h USDT-M linear Futures quote volume: Binance, then OKX, then the configured Futures fallback venues."""
     base=str(sym).upper().split("/")[0]
     if time.time()-_VOL_CACHE["t"]>600 or not _VOL_CACHE["m"]:
         rows=binance_futures_all_tickers()
@@ -4092,8 +4092,34 @@ def vol24_usdt(sym):
     v=_VOL_CACHE["m"].get(base)
     if v is None:
         okx=okx_swap_volumes()
-        if okx: v=okx.get(base)
-    return v
+        if okx:
+            v=okx.get(base)
+            if v is not None: _VOL_CACHE["m"][base]=float(v)
+    # If Binance and OKX are unavailable, read the quote-turnover from an actual USDT linear swap.
+    if v is None:
+        for label,exchange_id,options in _V10_FUTURE_EXCHANGES:
+            try:
+                ex=_v10_get_futures_exchange(exchange_id,options)
+                market_symbol=_v10_linear_swap_symbol(ex,base)
+                with _v10_futures_locks[exchange_id]: ticker=ex.fetch_ticker(market_symbol)
+                info=ticker.get("info") or {}
+                last=float(ticker.get("last") or ticker.get("close") or info.get("lastPrice") or 0.0)
+                qv=ticker.get("quoteVolume")
+                if qv is None:
+                    for key in ("turnover24h","quoteVolume","usdtVolume","quote_volume","turnoverOf24h"):
+                        raw=info.get(key)
+                        if raw not in (None,""):
+                            qv=float(raw); break
+                if qv is None:
+                    raw=info.get("volCcy24h") or info.get("volume24h") or info.get("volume")
+                    qv=float(raw)*last if raw not in (None,"") and last>0 else None
+                if qv is not None and float(qv)>0:
+                    v=float(qv); _VOL_CACHE["m"][base]=v
+                    log.info("24h Futures volume fallback %s via %s: %.0f USDT",base,label,v)
+                    break
+            except Exception as _ex:
+                log.debug("24h Futures volume %s via %s: %s",base,label,_ex)
+    return float(v) if v is not None else None
 
 def _publishable(r):
     """Hard publication gates beyond the signal rules: real Binance futures data, enough liquidity, entry not already invalidated/chased."""
@@ -4105,14 +4131,34 @@ def _publishable(r):
 
 async def run_autopost(bot):
     log.info("run_autopost: بدء المسح")
+    # Daily momentum first: add +/-10% Futures/market movers to the normal universe,
+    # then keep the ordinary 4H LONG/SHORT signal engine and all entry/SL protections.
     syms=await asyncio.to_thread(trend_universe,500)
-    results=await asyncio.to_thread(scan_sync,syms[:500])
-    # own scanner: only CONFIRMED SYS opportunities (all 4 conditions on the closed 4H bar); tiering decided by route_tier()
+    try:
+        gainers,losers=await asyncio.to_thread(get_top_movers)
+        mover_rows=[x for x in (gainers+losers) if abs(float(x.get("change",0) or 0))>=DAILY_MIN_CHANGE
+                    and float(x.get("volume",0) or 0)>=DAILY_MIN_VOLUME]
+    except Exception as _ex:
+        log.warning("daily movers unavailable: %s",_ex); mover_rows=[]
+    mover_change={str(x["symbol"]).upper():float(x.get("change",0) or 0) for x in mover_rows}
+    scan_syms=list(dict.fromkeys([str(x["symbol"]).upper() for x in mover_rows]+list(syms)))[:500]
+    log.info("run_autopost: scan=%d | movers(+/-10%%)=%d",len(scan_syms),len(mover_rows))
+    results=await asyncio.to_thread(scan_sync,scan_syms)
+    # Publish confirmed setups and C-grade forming alerts; C alerts are clearly marked as watch/higher-risk.
     cands=[r for r in results if (r.get("opportunity") or (ALLOW_C_POSTS and _sys_forming(r))) and _grade_ok(r["grade"])
            and r["sym"] not in WEAK_COINS and r["sym"] not in EXCLUDE_TICKERS and _publishable(r)]
     if len(active_signals())>=MAX_OPEN:
         log.warning(f"MAX_OPEN {len(active_signals())}/{MAX_OPEN}"); return dict(vip=0,free=0,total=0)
-    order=sorted(cands,key=lambda r:(-{"A+":3,"A":2,"B":1,"C":0}.get(r["grade"],0),-r.get("score",0),-r["rank"]))
+    def _priority(r):
+        side=1 if int(r.get("side",1))>0 else -1
+        ch=mover_change.get(str(r.get("sym","")).upper(),0.0)
+        momentum_match=int(abs(ch)>=DAILY_MIN_CHANGE and ch*side>0)
+        daily_bias=int((r.get("trends") or {}).get("1d",0) or 0)
+        daily_match=int(daily_bias==side)
+        # First: daily momentum in the same direction; second: daily trend alignment;
+        # then signal grade/score. A +10% move is priority, never an automatic entry.
+        return (-momentum_match,-daily_match,-{"A+":3,"A":2,"B":1,"C":0}.get(r["grade"],0),-r.get("score",0),-r["rank"])
+    order=sorted(cands,key=_priority)
     vip_n=free_n=posted=0
     for r in order:
         tier=route_tier(r)
@@ -4121,6 +4167,10 @@ async def run_autopost(bot):
         if tier in ("free","both") and (free_n>=FREE_POSTS_PER_CYCLE or day_counter("free")>=FREE_MAX_PER_DAY):
             if tier=="free": continue
         if not _can_post(r): continue
+        ch=mover_change.get(str(r.get("sym","")).upper(),0.0)
+        if abs(ch)>=DAILY_MIN_CHANGE:
+            direction="صاعد" if ch>0 else "هابط"
+            r.setdefault("reasons",[]).append(f"زخم يومي: تغير 24 ساعة {ch:+.2f}% ({direction})")
         try: tier,sent,ok,_r=await dispatch_signal(bot,r,admin_copy=False)
         except Exception: continue
         if ok:
@@ -4467,7 +4517,7 @@ async def weekly_report_loop(app):
         except Exception: log.exception("weekly_report")
         await asyncio.sleep(CYCLE_PROMO)
 
-def recently_posted(sym, hours=6):
+def recently_posted(sym, hours=3):
     cut = now_s() - hours*3600
     with store.lock:
         return any(k.startswith(f"{sym}:") and v > cut for k, v in store.data["posted"].items())
