@@ -242,7 +242,7 @@ SYS_MARGIN_PCT=0.10          # every trade uses 10% of capital as margin
 SYS_LEV_MAX=20               # absolute leverage ceiling
 SYS_LIQ_FRAC=0.6             # stop must sit within 60% of the liquidation distance (1/lev)
 SYS_REF_ATR=(1.0,2.0,3.0,4.0)  # informational reference levels in 4H ATR units (swing exits by trailing stop, no fixed target)
-SYS_DEFAULTS=dict(lev=3,cap_h=96,long=True,short=True,mode="dyn",stop_k=1.2,tp_k=1.0,long_engine="vol_break",short_engine="keltner",regime="btc200")   # CANDIDATE: BTC-EMA200 regime filter (LONG only in bull, SHORT only in bear); see /bt comparison 2026-12-09   # default = daily LONG trend (the only plan that held on your data); swing/scalp stay selectable
+SYS_DEFAULTS=dict(lev=3,cap_h=96,long=True,short=True,mode="dyn",stop_k=1.2,tp_k=1.0,long_engine="vol_break",short_engine="keltner",regime="off")   # default = daily LONG trend (the only plan that held on your data); swing/scalp stay selectable
 # ===== RC8 dynamic exit plan ("dyn"): stop from structure+ATR, 4 real targets, BE after TP1, trailing after TP2, 96h cap =====
 DYN_STOP_ATR=(1.8,2.8)       # initial stop distance clamp in 4H ATR (widened from 1.5-2.5: backtest showed 839/2216 trades = 37.9% hit the hard stop outright — a large share look like normal-volatility noise catching a too-tight stop, not a wrong direction)
 DYN_STOP_PCT=(0.025,0.065)   # ...and never tighter than 2.5% nor (unless the ATR distance itself is wider) wider than 6.5% of price
@@ -5651,6 +5651,44 @@ async def cmd_neon(update,ctx):
         await wait.edit_text(f"⚠️ {str(e)[:150]}")
 
 @admin_only
+@admin_only
+async def cmd_diag(update,ctx):
+    """/diag [N] — READ-ONLY diagnosis: why are there no posts? Scans top N coins and tallies the rejection reasons. Never posts anything."""
+    try: n=min(max(int(ctx.args[0]) if ctx.args else 60,10),200)
+    except ValueError: n=60
+    wait=await update.message.reply_text(f"⏳ تشخيص بدون نشر · {n} عملة...")
+    try:
+        syms=await asyncio.to_thread(trend_universe,n)
+        results=await asyncio.to_thread(scan_sync,syms[:n])
+        total=len(results); opp=sum(1 for r in results if r.get("opportunity"))
+        forming=sum(1 for r in results if (not r.get("opportunity")) and _sys_forming(r))
+        drift_cancel=sum(1 for r in results if any("الإشارة ملغاة" in w for w in (r.get("warnings") or [])))
+        too_wide=sum(1 for r in results if any("وقف" in w and ("واسع" in w or "عريض" in w) for w in (r.get("warnings") or [])))
+        grades={}
+        for r in results: grades[r.get("grade","?")]=grades.get(r.get("grade","?"),0)+1
+        conds={}
+        for r in results:
+            c=int((r.get("factor_scores") or {}).get("conds_met",0)); conds[c]=conds.get(c,0)+1
+        bl={}
+        for r in results:
+            if r.get("opportunity"): continue
+            for w in (r.get("warnings") or [])[:2]:
+                key=w.split(":")[0][:60]; bl[key]=bl.get(key,0)+1
+        top_bl=sorted(bl.items(),key=lambda kv:-kv[1])[:5]
+        lines=[f"🔬 تشخيص (بدون نشر) · {total} عملة",
+               f"✅ إشارات مؤكدة: {opp}",
+               f"🔮 قيد التكوّن (2/4+): {forming}",
+               f"🚫 ملغاة بسبب الدخول/drift: {drift_cancel}",
+               f"📏 وقف واسع يتجاوز الحد: {too_wide}",
+               "",
+               "توزيع الشروط المتحققة (من 4): "+" · ".join(f"{k}/4:{v}" for k,v in sorted(conds.items())),
+               "توزيع الدرجات: "+" · ".join(f"{k}:{v}" for k,v in sorted(grades.items())),
+               ""]
+        lines+=["أكثر أسباب الرفض:"]+[f"• {k} ({v})" for k,v in top_bl] if top_bl else ["أسباب الرفض: لا شيء مسجّل"]
+        await wait.edit_text("\n".join(lines)[:4000])
+    except Exception as e:
+        log.exception("diag"); await wait.edit_text(f"⚠️ {type(e).__name__}: {str(e)[:150]}")
+
 async def cmd_forcepost(update,ctx):
     wait=await update.message.reply_text("⏳ جارٍ المسح والنشر...")
     try:
@@ -7392,7 +7430,7 @@ def main():
     handlers=[
         ("version",cmd_version),("start",cmd_start),("help",cmd_help),("myid",cmd_myid),("vip",cmd_vip),
         ("menu",cmd_menu),("daily",cmd_daily),("cross",cmd_cross),("predict",cmd_predict),
-        ("forcepost",cmd_forcepost),("clearsignals",cmd_clearsignals),
+        ("forcepost",cmd_forcepost),("clearsignals",cmd_clearsignals),("diag",cmd_diag),
         ("smartcleanup",cmd_smartcleanup),("debug",cmd_debug),("health",cmd_health),("regime",cmd_regime),("smartmoney",cmd_smartmoney),("active",cmd_active),
         ("post",cmd_post),("bt",cmd_bt),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("perf",cmd_perf),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
         ("scan",cmd_scan),("short",cmd_short),("delist",cmd_delist),("price",cmd_price),
