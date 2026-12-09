@@ -87,7 +87,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.5 · Futures-only universe + $50k volume floor + daily momentum priority + publish-path diagnostics · 2026-12-09"
+BOT_VERSION = "Ryma Crypto RC8.6 · Symbol-level LONG/SHORT publication lock + guarded manual posting · 2026-12-09"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -3972,23 +3972,52 @@ async def _announce_event(bot,coin,tf,side,e,R,trade):
     if tier=="vip" and VIP_RESULTS_IN_FREE and CHANNEL_ID and k in ("TP","SL","BE","TRAIL","TIME"):
         await notify_free(bot,vip_result_teaser(coin,side,e,trade))
 
+# One process-wide, symbol-level publication reservation. Prevents LONG/SHORT races
+# when the autoposter, TrendSpider worker, or an admin command try to publish together.
+_PUBLISH_RESERVATION_LOCK = threading.RLock()
+_PUBLISHING_SYMBOLS = set()
+
+def _reserve_symbol_publication(res):
+    sym=str(res.get("sym","")).upper()
+    if not sym: return False, "رمز العملة غير صالح"
+    with _PUBLISH_RESERVATION_LOCK:
+        if sym in _PUBLISHING_SYMBOLS:
+            return False, "توجد محاولة نشر جارية لنفس العملة"
+        # Re-check all durable gates while holding the reservation lock.
+        why=_post_block_reason(res)
+        if why: return False, why
+        _PUBLISHING_SYMBOLS.add(sym)
+        return True, None
+
+def _release_symbol_publication(res):
+    sym=str(res.get("sym","")).upper()
+    with _PUBLISH_RESERVATION_LOCK:
+        _PUBLISHING_SYMBOLS.discard(sym)
+
 async def dispatch_signal(bot,res,admin_copy=True):
-    """Single publishing path (TrendSpider and own scanner): decide tier, trim targets for FREE, publish, then track."""
+    """Single guarded publishing path. A symbol can have only one active/pending alert, regardless of side."""
     res=dict(res)                                     # never mutate the shared analysis cache
     tier=route_tier(res); res["tier"]=tier
-    if tier=="free": res["lv"]=_lv_with_n_tps(res["lv"],FREE_TP_COUNT)
-    sent=await publish(bot,res,vip=tier in ("vip","both"),free=tier in ("free","both"),admin_copy=admin_copy)
-    vip_ok=_sent_ok(sent,"VIP_"); free_ok=_sent_ok(sent,"FREE_")
-    ok=vip_ok if tier=="vip" else (free_ok if tier=="free" else (vip_ok or free_ok))
-    if ok:
-        # counted ONLY after a successful send; persisted immediately so a restart cannot exceed the daily limits
-        if tier in ("vip","both") and vip_ok: day_counter_inc("vip")
-        if tier in ("free","both") and free_ok: day_counter_inc("free")
-        if tier=="both" and vip_ok: day_counter_inc("vip_b")
-        _mark_posted(res)
-        try: await asyncio.to_thread(store.flush)
-        except Exception as _ex: log.debug("counter flush: %s",_ex)
-    return tier,sent,ok,res
+    reserved,reason=_reserve_symbol_publication(res)
+    if not reserved:
+        log.warning("signal publish blocked %s %s: %s",res.get("sym"),"LONG" if int(res.get("side",1))>0 else "SHORT",reason)
+        return tier,[],False,res
+    try:
+        if tier=="free": res["lv"]=_lv_with_n_tps(res["lv"],FREE_TP_COUNT)
+        sent=await publish(bot,res,vip=tier in ("vip","both"),free=tier in ("free","both"),admin_copy=admin_copy)
+        vip_ok=_sent_ok(sent,"VIP_"); free_ok=_sent_ok(sent,"FREE_")
+        ok=vip_ok if tier=="vip" else (free_ok if tier=="free" else (vip_ok or free_ok))
+        if ok:
+            # Count and persist only after Telegram confirms a successful send.
+            if tier in ("vip","both") and vip_ok: day_counter_inc("vip")
+            if tier in ("free","both") and free_ok: day_counter_inc("free")
+            if tier=="both" and vip_ok: day_counter_inc("vip_b")
+            _mark_posted(res)
+            try: await asyncio.to_thread(store.flush)
+            except Exception as _ex: log.debug("counter flush: %s",_ex)
+        return tier,sent,ok,res
+    finally:
+        _release_symbol_publication(res)
 
 def _trendspider_signal(alert):
     """TrendSpider decides direction and timing. Ryma contributes the price, ATR-based levels and a confluence grade:
@@ -5984,9 +6013,11 @@ async def cmd_post(update,ctx):
     force=len(ctx.args)>1 and ctx.args[1].lower()=="force"
     if res.get("wait") or (not res.get("opportunity") and not force):
         await update.message.reply_text(f"⛔ {sym}: ليست فرصة مؤكدة (رادار فقط) — لا تُنشر. للنشر القسري: /post {sym} force"); return
-    sent=await publish(ctx.bot,res,vip=True,free=True,admin_copy=False)
-    if any(x.startswith(("VIP_", "FREE_")) for x in sent) and can_track(res): track_signal(res)
-    await update.message.reply_text(f"✅ نُشر: {', '.join(sent)}")
+    tier,sent,ok,_res=await dispatch_signal(ctx.bot,res,admin_copy=False)
+    if not ok:
+        await update.message.reply_text(f"⛔ لم تُنشر {sym}: {', '.join(sent) if sent else 'العملة محجوبة بسبب إشارة سابقة أو محاولة نشر أخرى'}")
+        return
+    await update.message.reply_text(f"✅ نُشرت {sym} ضمن {tier.upper()}: {', '.join(sent)}")
 
 
 def _parse_bt_span(value=None,default_years=2.0):
