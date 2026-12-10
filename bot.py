@@ -1,4 +1,4 @@
-import os, io, re, json, time, asyncio, logging, threading, functools, hashlib, hmac
+import os, io, re, json, time, asyncio, logging, threading, functools, hashlib, hmac, copy
 import datetime as dt
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np, pandas as pd, requests, ccxt, matplotlib
@@ -2515,8 +2515,10 @@ def trade_step(p,o,h,l,c,atr,mid=None):
         stop_px=min(o,p["sl"]) if s==1 else max(o,p["sl"])      # a gap through the stop fills at the open
         return close_at(p,stop_px,kind,ev)
     p["ext"]=max(p["ext"],h) if s==1 else min(p["ext"],l)
-    for tp in p["tps"]:
-        if not tp.get("hit") and ((s==1 and h>=tp["px"]) or (s==-1 and l<=tp["px"])): tp["hit"]=True   # info only
+    for j,tp in enumerate(p["tps"],1):
+        if not tp.get("hit") and ((s==1 and h>=tp["px"]) or (s==-1 and l<=tp["px"])):
+            tp["hit"]=True
+            ev.append(dict(kind="TP",j=j,px=tp["px"],pct=tp.get("pct",0),info=True))
     ta=p.get("trail_atr")
     if ta and atr and atr>0:
         new=p["ext"]-s*float(ta)*atr
@@ -2665,7 +2667,17 @@ def check_signals_sync():
                         if p.get("state") not in ("pending","open"): break
                         ev=trade_step(p,row.open,row.high,row.low,row.close,row.atr,mid=(midmap.get(row.t) if midmap else None))
                         p["next_t"]=int(row.t)+TF_MS[tf]
-                        notes += [(coin,tf,p["side"],e,p.get("R"),p["id"]) for e in ev if e["kind"]!="DONE"]
+                        visible_events=[e for e in ev if e["kind"]!="DONE"]
+                        for event_index,event in enumerate(visible_events):
+                            event_trade=copy.deepcopy(p)
+                            if event.get("kind")=="TP":
+                                reached=int(event.get("j") or 0)
+                                for tp_index,tp in enumerate(event_trade.get("tps") or [],1):
+                                    tp["hit"] = bool(tp_index <= reached)
+                                # Intermediate target updates must never look like a completed trade.
+                                if event_index < len(visible_events)-1 or p.get("state")!="closed":
+                                    event_trade["state"]="open"; event_trade["result"]=None
+                            notes.append((coin,tf,p["side"],event,p.get("R"),p["id"],event_trade))
                         if p["state"] in ("closed","expired"): break
                     store.save("signals")
                 if p.get("state")=="closed": _archive(p)
@@ -3796,14 +3808,13 @@ async def publish(bot,res,vip=True,free=False,admin_copy=False):
     sent=[]
     if vip and VIP_CHANNEL_ID:
         try:
-            card=await asyncio.to_thread(render_trade_card,res,"vip")
-            await bot.send_photo(VIP_CHANNEL_ID,photo=io.BytesIO(card.getvalue()),caption=caption_vip_ar(res)[:1000],
-                parse_mode=ParseMode.HTML,protect_content=PROTECT,
-                reply_markup=keyboard_vip(res["sym"],res["tf"],res.get("source","binance_fut"),"ar"))
+            await bot.send_message(VIP_CHANNEL_ID,caption_vip_ar(res)[:4000],
+                parse_mode=ParseMode.HTML,protect_content=PROTECT,link_preview_options=NO_PREVIEW)
             sent.append("VIP_SIGNAL")
         except Exception as e: log.warning("vip signal: %s",e)
     if free and CHANNEL_ID:
         try:
+            # Channel publications always show all four targets; the 2-target FREE limit is analysis-only.
             msg=await bot.send_message(CHANNEL_ID,caption_vip_ar(res)[:4000],
                 parse_mode=ParseMode.HTML,protect_content=PROTECT,link_preview_options=NO_PREVIEW)
             _remember_free_post(msg)
@@ -3902,8 +3913,11 @@ async def _send_photo_safe(bot,chat,data):
     except Exception as ex: log.warning("result photo %s: %s",chat,str(ex)[:80])
 
 async def _announce_event(bot,coin,tf,side,e,R,trade):
-    """Publish one clean update only when a target or the stop loss is reached."""
+    """Publish one incremental, truthful update for each newly reached target/stop."""
     tier=trade.get("tier","both"); k=e["kind"]; j=int(e.get("j") or 0)
+    if k=="TP":
+        hits=[i for i,tp in enumerate(trade.get("tps") or [],1) if tp.get("hit")]
+        if not hits or j not in hits: return
     if k not in ("TP","SL"): return
     to_vip=tier in ("vip","both")
     to_free=(tier=="free") or bool(trade.get("free_mirror_published"))
@@ -4320,13 +4334,8 @@ def render_result_card(coin,tf,side,e,trade):
     return _to_png(fig)
 
 async def send_result_image(bot,img_buf,free_ok):
-    data=img_buf.getvalue()
-    if VIP_CHANNEL_ID:
-        try: await bot.send_photo(VIP_CHANNEL_ID,io.BytesIO(data),protect_content=PROTECT)
-        except Exception as ex: log.warning(f"result vip: {str(ex)[:80]}")
-    if free_ok and CHANNEL_ID:
-        try: await bot.send_photo(CHANNEL_ID,io.BytesIO(data),protect_content=PROTECT)
-        except Exception as ex: log.warning(f"result free: {str(ex)[:80]}")
+    # Public channels are text-only: never post the legacy dark result/chart image.
+    return False
 
 async def trial_notice_loop(app):
     await asyncio.sleep(120)
@@ -4380,9 +4389,13 @@ async def tracker_loop(app):
             cycle+=1
             if cycle%CLEANUP_EVERY_CYCLES==0: await asyncio.to_thread(smart_cleanup_trades)
             notes=await asyncio.to_thread(check_signals_sync)
-            for coin,tf,side,e,R,trade_id in notes:
-                with store.lock:
-                    found=next((dict(p) for p in store.data["signals"] if p.get("id")==trade_id),None)
+            for note in notes:
+                coin,tf,side,e,R,trade_id=note[:6]
+                found=note[6] if len(note)>6 else None
+                if found is None:
+                    with store.lock:
+                        current=next((p for p in store.data["signals"] if p.get("id")==trade_id),None)
+                        found=copy.deepcopy(current) if current else None
                 if not found: continue
                 try: await _announce_event(app.bot,coin,tf,side,e,R,found)
                 except Exception: log.exception("announce event")
