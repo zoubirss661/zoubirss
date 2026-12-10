@@ -3624,10 +3624,8 @@ def keyboard_free(sym,tf,source="binance_fut",lang="en"):
     return None
 
 def keyboard_vip(sym,tf,source="binance_fut",lang="en"):
-    return InlineKeyboardMarkup([[
-        _btn("💎 جميع ميزات وخصائص VIP" if lang=="ar" else "💎 VIP FEATURES & BENEFITS",
-             callback_data="vip_features")
-    ]])
+    # Navigation is provided by the single pinned VIP channel post.
+    return None
 
 def keyboard_admin(sym,tf,source="binance_fut",lang="en"):
     ar = (lang == "ar")
@@ -3806,7 +3804,7 @@ async def publish(bot,res,vip=True,free=False,admin_copy=False):
         except Exception as e: log.warning("vip signal: %s",e)
     if free and CHANNEL_ID:
         try:
-            msg=await bot.send_message(CHANNEL_ID,caption_free_ar(res)[:4000],
+            msg=await bot.send_message(CHANNEL_ID,caption_vip_ar(res)[:4000],
                 parse_mode=ParseMode.HTML,protect_content=PROTECT,link_preview_options=NO_PREVIEW)
             _remember_free_post(msg)
             sent.append("FREE_SIGNAL")
@@ -3909,7 +3907,7 @@ async def _announce_event(bot,coin,tf,side,e,R,trade):
     if k not in ("TP","SL"): return
     to_vip=tier in ("vip","both")
     to_free=(tier=="free") or bool(trade.get("free_mirror_published"))
-    free_event=to_free and not (k=="TP" and j>FREE_TP_COUNT)
+    free_event=to_free
     if to_vip and VIP_CHANNEL_ID:
         msg=event_text(coin,tf,side,e,R,"vip",trade=trade)
         if msg:
@@ -3982,7 +3980,7 @@ async def free_mirror_loop(app):
                     lv=dict(payload.get("lv") or {})
                     lv["entry"]=trade_copy.get("fill") or trade_copy.get("entry") or lv.get("entry")
                     lv["sl"]=trade_copy.get("sl",lv.get("sl"))
-                    lv["tps"]=[dict(x) for x in (trade_copy.get("tps") or lv.get("tps") or [])[:FREE_TP_COUNT]]
+                    lv["tps"]=[dict(x) for x in (trade_copy.get("tps") or lv.get("tps") or [])[:VIP_TP_COUNT]]
                     payload["lv"]=lv; payload["free_mirror"]=True
                     payload["tier"]="free"
                     sent=await publish(app.bot,payload,vip=False,free=True,admin_copy=False)
@@ -4035,7 +4033,7 @@ async def dispatch_signal(bot,res,admin_copy=True):
             return tier,sent,True,res
         # C/ordinary FREE-only signals are published immediately, without a VIP mirror.
         res["tier"]="free"
-        res["lv"]=_lv_with_n_tps(res["lv"],FREE_TP_COUNT)
+        res["lv"]=_lv_with_n_tps(res["lv"],VIP_TP_COUNT)
         sent=await publish(bot,res,vip=False,free=True,admin_copy=admin_copy)
         free_ok=_sent_ok(sent,"FREE_")
         if free_ok:
@@ -5353,8 +5351,10 @@ async def cmd_pinvipinfo(update,ctx):
     if not await _is_channel_admin_user(update): return
     if not VIP_CHANNEL_ID:
         await update.message.reply_text("VIP_CHANNEL_ID غير مضبوط في Railway"); return
-    body=build_vip_page()
-    kb=InlineKeyboardMarkup([[_btn("💎 جميع ميزات وخصائص VIP",callback_data="vip_features")]])
+    body=("💎 <b>RYMA CRYPTO VIP</b>\n\n"
+          "كل أدواتك وخدماتك في مكان واحد. اضغط الزر لفتح القائمة الخاصة بالمشتركين:\n"
+          "🐋 رادارات الحيتان والسيولة\n⚡ الفرص المبكرة والانفجارات\n🔻 رادار الشورت والفرص الذهبية\n📊 بيانات الفيوتشر والصفقات النشطة")
+    kb=InlineKeyboardMarkup([[_btn("📋 فتح قائمة الرادارات والفرص والخدمات",callback_data="vip_menu")]])
     try:
         msg=await ctx.bot.send_message(VIP_CHANNEL_ID,body,reply_markup=kb,protect_content=PROTECT)
         await ctx.bot.pin_chat_message(VIP_CHANNEL_ID,msg.message_id,disable_notification=True)
@@ -7176,7 +7176,7 @@ async def cb_handler(update,ctx):
 def free_event_text(coin,tf,side,e,R,trade):
     k=e["kind"]
     if k in ("ENTRY","BE_MOVED"): return None
-    return event_text(coin,tf,side,e,R,"free",trade=trade)
+    return event_text(coin,tf,side,e,R,"vip",trade=trade)
 
 def grade_winrate(grade):
     with store.lock: h=[x for x in store.data["history"] if x.get("grade")==grade and not x.get("shadow") and x.get("setup")!="RADAR"]
