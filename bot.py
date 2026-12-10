@@ -20,7 +20,7 @@ matplotlib.use("Agg")
 matplotlib.rcParams["font.family"] = ["DejaVu Sans", "Noto Naskh Arabic", "Amiri", "sans-serif"]
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.patches import FancyBboxPatch, Rectangle, Polygon
+from matplotlib.patches import FancyBboxPatch, Rectangle, Polygon, Circle, RegularPolygon
 import matplotlib.patheffects as pe
 from matplotlib.colors import LinearSegmentedColormap
 try:
@@ -64,6 +64,7 @@ VIP_INVITE_LINK = _e("VIP_INVITE_LINK", "https://t.me/+gTMJiBiiC_IyZjZk")
 CONTACT_URL = f"https://t.me/{CONTACT_LINK.lstrip('@')}" if CONTACT_LINK else CHANNEL_LINK
 PAYMENT_INFO = _e("PAYMENT_INFO")
 PROTECT = _e("PROTECT_CONTENT", "1") == "1"
+FREE_MIRROR_DELAY_SECONDS = max(60, min(86400, _int("FREE_MIRROR_DELAY_SECONDS", 900)))
 # Adaptive AI layer (optional until a properly walk-forward-trained model is deployed)
 RYMA_AI_ENABLED = _e("RYMA_AI_ENABLED", "1") == "1"
 RYMA_AI_PROVIDER = "hybrid_rules"  # local deterministic MTF rules; optional ML is auxiliary
@@ -87,7 +88,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.6 · Symbol-level LONG/SHORT publication lock + guarded manual posting · 2026-12-09"
+BOT_VERSION = "Ryma Crypto RC8.7 · Minimal white signal cards + VIP/Free channel publishing · 2026-12-10"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -2708,39 +2709,32 @@ def grade_history_stats(grade=None, limit=500):
 
 
 def format_trade_card(p,event_kind=None,event_data=None,tier="vip"):
-    side=p.get("side",1); side_lbl="LONG" if side==1 else "SHORT"; dot="🔵" if side==1 else "🔴"
+    side=p.get("side",1); side_lbl="LONG" if side==1 else "SHORT"
     coin=p.get("coin") or p.get("sym") or "?"
-    tps_all=p.get("tps") or []; tps=tps_all[:FREE_TP_COUNT] if tier=="free" else tps_all
-    lines=[f"{dot} <b>{coin}/USDT {side_lbl}</b>","",f"{dot} Entry: {fmt(p.get('fill') or p.get('entry') or 0)}",
-           f"📡 Source: {display_source(p.get('source','binance_fut'))}"]
-    for i,tp in enumerate(tps,1): lines.append(f"🎯 TP{i}: {fmt(tp['px'])}{'✅' if tp.get('hit') else ''}")
-    if p.get("trail_on"): lines.append(f"🛑 Trail SL: {fmt(p['sl'])}")
-    elif p.get("be"): lines.append(f"🛑 BE: {fmt(p['sl'])}")
-    else: lines.append(f"🛑 SL: {fmt(p['sl'])}")
-    if p.get("lev"): lines.append(f"⚙️ {p['lev']}x · هامش {float(p.get('margin_pct') or 10):g}% · {p.get('system','')}")
-    hits=sum(1 for t_ in tps if t_.get("hit"))
-    if tier=="free": lines+=["",f"📊 الأهداف المحققة: {hits}/{len(tps)}"]
-    else: lines+=["",f"📊 R: {p.get('realized',0.0):+.2f} | TP: {hits}/{len(tps)}"]
-    st=grade_history_stats(p.get("grade"))
-    if st and st["n"]>=5: lines.append(f"📊 درجة {p.get('grade','?')}: نجاح تاريخي {st['rate']}% من {st['n']} صفقة")
+    tps=(p.get("tps") or [])[:4]
+    lines=[f"{'🟢' if side==1 else '🔴'} <b>{coin}/USDT · {side_lbl}</b>",
+           f"➡️ Entry: <code>{fmt(p.get('fill') or p.get('entry') or 0)}</code>"]
+    for i,tp in enumerate(tps,1):
+        lines.append(f"🎯 Target {i}: <code>{fmt(tp.get('px',0))}</code>{' ✅' if tp.get('hit') else ''}")
+    lines.append(f"🛑 Stop Loss: <code>{fmt(p.get('sl',0))}</code>")
     if p.get("state")=="closed":
-        labels={"TP":"✅ صفقة ناجحة بالكامل","SL":"🛑 ضرب وقف الخسارة","BE":"🔒 خروج على التعادل","TRAIL":"🔁 خروج بالوقف المتحرك",
-                "TIME":"⏱ انتهت المدة","PROFIT_TAKE":"💰 أخذ الربح الذكي","SMART_EXIT":"🧹 خروج ذكي","AGE_CLOSE":"📅 انتهاء العمر"}
-        tail=labels.get(p.get("result",""),"🏁 انتهت")
-        lines+=["",tail if tier=="free" else f"{tail} | {p.get('R',0):+.2f}R"]
-    lines+=["","📋 تنبيه معلومات — البوت لا ينفّذ صفقات"]
+        labels={"TP":"✅ اكتملت الأهداف","SL":"🛑 تحقق وقف الخسارة","BE":"🔒 إغلاق عند التعادل",
+                "TRAIL":"🔁 إغلاق بالوقف المتحرك","TIME":"⏱ انتهاء مدة الصفقة",
+                "PROFIT_TAKE":"✅ إغلاق على ربح","SMART_EXIT":"🧹 إغلاق ذكي","AGE_CLOSE":"⏱ انتهاء مدة الصفقة"}
+        lines.append(labels.get(p.get("result"),"🏁 انتهت الصفقة"))
     return "\n".join(lines)
 
-
 def event_text(coin,tf,side,e,R,tier="free",trade=None):
-    k=e["kind"]
-    if trade is not None:
-        card=format_trade_card(trade,k,e,tier=tier)
-        headers={"TP":f"🎯 <b>تحقق الهدف {e['j']}</b>\n\n","SL":"🛑 <b>ضرب وقف الخسارة</b>\n\n",
-                 "BE":"🔒 <b>خروج على التعادل</b>\n\n","TRAIL":"🔁 <b>خروج بالوقف المتحرك</b>\n\n",
-                 "TIME":"⏱ <b>انتهت المدة</b>\n\n","BE_MOVED":"🔒 <b>نُقل الوقف للتعادل</b>\n\n",
-                 "ENTRY":"✅ <b>تفعّل الدخول</b>\n\n"}
-        return headers.get(k,"")+card
+    """One compact, non-duplicated target/stop update; never repost the full signal."""
+    if trade is None: return None
+    k=e.get("kind"); direction="LONG" if side==1 else "SHORT"
+    head=f"<b>#{coin}/USDT · {direction}</b>"
+    if k=="TP":
+        j=int(e.get("j") or 0); tps=trade.get("tps") or []
+        px=(tps[j-1].get("px") if 0<j<=len(tps) else e.get("px"))
+        return f"{head}\n🎯 Target {j} reached: <code>{fmt(px or 0)}</code> ✅"
+    if k=="SL":
+        return f"{head}\n🛑 Stop Loss reached: <code>{fmt(trade.get('sl') or e.get('px') or 0)}</code>"
     return None
 
 def _build_daily_lists(force_side=None):
@@ -3477,46 +3471,34 @@ def render_pattern_chart(res, tier="free"):
     return _to_png(fig)
 
 def render_trade_card(res,tier="free"):
-    lv,side,sym,tf=res["lv"],res["side"],res["sym"],res["tf"]
-    grade=res.get("grade","?")
-    is_long=side==1
-    accent="#00ff9c" if is_long else "#ff4d6d"
-    entry,sl=lv["entry"],lv["sl"]; tps=lv["tps"]
-    risk=abs(entry-sl)
-    rr=abs(tps[0]["px"]-entry)/risk if (risk>0 and tps) else 0.0
-    fig=_new_fig(12,7.2,"#050a10")
+    """Minimal white-on-dark signal card; monochrome marks avoid emoji font substitution in PNG."""
+    lv,side,sym=res["lv"],res["side"],res["sym"]
+    tps=list(lv.get("tps") or [])[:4]
+    fig=_new_fig(12,7.0,"#111820")
     ax=fig.add_axes([0,0,1,1]); ax.set_xlim(0,1); ax.set_ylim(0,1); ax.axis("off")
-    grad=LinearSegmentedColormap.from_list("card",["#0a1d15" if is_long else "#1d0a11","#050a10"])
-    ax.imshow(np.linspace(0,1,256).reshape(-1,1),extent=[0,1,0,1],aspect="auto",cmap=grad,zorder=0)
-    ax.add_patch(FancyBboxPatch((0.012,0.02),0.976,0.96,boxstyle="round,pad=0,rounding_size=0.03",fc="none",ec=accent,lw=2.2,zorder=1))
-    glow=[pe.withStroke(linewidth=6,foreground=accent,alpha=0.18),pe.Normal()]
-    ax.text(0.5,0.925,"RYMA CRYPTO",ha="center",va="center",color=accent,fontsize=26,fontweight="bold",zorder=4,path_effects=glow)
-    ax.text(0.5,0.878,f"Automated Signal Card  ·  {display_source(res.get('source', 'binance_fut'))}",ha="center",va="center",color="#94a3b8",fontsize=12,zorder=4)
-    ax.text(0.5,0.79,f"{sym}",ha="center",va="center",color="#ffffff",fontsize=60,fontweight="bold",zorder=4)
-    ax.text(0.5,0.725,"/USDT PERPETUAL",ha="center",va="center",color="#94a3b8",fontsize=14,zorder=4)
-    ax.add_patch(FancyBboxPatch((0.36,0.615),0.28,0.07,boxstyle="round,pad=0,rounding_size=0.015",
-                                fc="#06150f" if is_long else "#150609",ec=accent,lw=2.0,zorder=3))
-    ax.text(0.5,0.65,"▲ LONG" if is_long else "▼ SHORT",ha="center",va="center",color=accent,
-            fontsize=24,fontweight="bold",zorder=4,path_effects=glow)
-    def box(x,y,w,h,label,value,col,dim=False):
-        ax.add_patch(FancyBboxPatch((x,y),w,h,boxstyle="round,pad=0,rounding_size=0.012",
-                                    fc="#0b1220",ec=col if not dim else "#334155",lw=1.6,zorder=2))
-        if not dim: ax.add_patch(Rectangle((x+0.012,y+h-0.01),w-0.024,0.008,color=col,zorder=3))
-        ax.text(x+w/2,y+h*0.72,label,ha="center",va="center",color="#94a3b8" if not dim else "#475569",fontsize=12,zorder=4)
-        tt=ax.text(x+w/2,y+h*0.33,value,ha="center",va="center",color=col if not dim else "#475569",fontsize=24,fontweight="bold",zorder=4)
-        if not dim: tt.set_path_effects([pe.withStroke(linewidth=5,foreground=col,alpha=0.2),pe.Normal()])
-    w,h=0.27,0.15; xs=[0.07,0.365,0.66]
-    box(xs[0],0.40,w,h,"ENTRY",fmt(entry),"#60a5fa")
-    box(xs[1],0.40,w,h,"STOP LOSS",fmt(sl),"#ff4d6d")
-    box(xs[2],0.40,w,h,"TARGET 1",fmt(tps[0]["px"]),accent)
-    box(xs[0],0.20,w,h,"TARGET 2",fmt(tps[1]["px"]),accent)
-    if len(tps)>=4:
-        box(xs[1],0.20,w,h,"TARGET 3",fmt(tps[2]["px"]),accent)
-        box(xs[2],0.20,w,h,"TARGET 4",fmt(tps[3]["px"]),accent)
-    ax.text(0.5,0.10,f"R:R  {rr:.1f}:1     ·     GRADE  {grade}     ·     TIMEFRAME  {tf.upper()}",
-            ha="center",va="center",color="#e2e8f0",fontsize=14,fontweight="bold",zorder=4)
-    ax.text(0.5,0.045,f"Source: {display_source(res.get('source', 'binance_fut'))}  ·  Trading involves risk  ·  Not financial advice",
-            ha="center",va="center",color="#64748b",fontsize=10,zorder=4)
+    ax.add_patch(FancyBboxPatch((0.018,0.025),0.964,0.95,boxstyle="round,pad=0,rounding_size=0.025",
+                                fc="#111820",ec="#273444",lw=1.2,zorder=1))
+    ax.text(0.5,0.91,"RYMA CRYPTO",ha="center",va="center",color="#ffffff",fontsize=25,fontweight="bold",zorder=3)
+    ax.text(0.5,0.80,f"{sym}/USDT",ha="center",va="center",color="#ffffff",fontsize=39,fontweight="bold",zorder=3)
+    ax.text(0.5,0.715,"LONG" if side==1 else "SHORT",ha="center",va="center",color="#ffffff",fontsize=22,fontweight="bold",zorder=3)
+    rows=[("ENTRY",fmt(lv.get("entry",0)),"entry")]
+    rows += [(f"TARGET {i}" + ("  ✓" if tp.get("hit") else ""),fmt(tp.get("px",0)),"target") for i,tp in enumerate(tps,1)]
+    rows += [("STOP LOSS",fmt(lv.get("sl",0)),"stop")]
+    y=0.60; step=0.085 if len(rows)>=6 else 0.10
+    for label,value,kind in rows:
+        if kind=="target":
+            ax.add_patch(Circle((0.205,y),0.014,fill=False,edgecolor="#ffffff",linewidth=1.5,zorder=3))
+            ax.add_patch(Circle((0.205,y),0.006,fill=False,edgecolor="#ffffff",linewidth=1.2,zorder=3))
+        elif kind=="stop":
+            ax.add_patch(RegularPolygon((0.205,y),numVertices=8,radius=0.018,orientation=0,
+                                        facecolor="none",edgecolor="#ffffff",linewidth=1.4,zorder=3))
+            ax.text(0.205,y,"!",ha="center",va="center",color="#ffffff",fontsize=12,fontweight="bold",zorder=4)
+        else:
+            ax.annotate("",xy=(0.222,y),xytext=(0.185,y),arrowprops=dict(arrowstyle="->",color="#ffffff",lw=1.5),zorder=3)
+        ax.text(0.27,y,label,ha="left",va="center",color="#ffffff",fontsize=17,fontweight="medium",zorder=3)
+        ax.text(0.76,y,value,ha="right",va="center",color="#ffffff",fontsize=19,fontweight="bold",zorder=3)
+        y-=step
+    ax.text(0.5,0.055,"RYMA CRYPTO",ha="center",va="center",color="#ffffff",alpha=0.28,fontsize=11,zorder=3)
     return _to_png(fig)
 
 def caption_wait(res,lang="ar"):
@@ -3643,24 +3625,14 @@ def caption_core(res,tier="free",lang="ar"):
     return "\n".join(lines)
 
 def keyboard_free(sym,tf,source="binance_fut",lang="en"):
-    return InlineKeyboardMarkup([
-        [_btn(t("risk_btn",lang),callback_data=f"calc_risk:{sym}"),_btn(t("port_btn",lang),callback_data=f"add_port:{sym}")],
-        [_btn(t("chart_btn",lang),callback_data=f"chart:{sym}"), _btn(t("refresh_btn",lang),callback_data=f"tf:{sym}:{tf}")],
-        [_btn(t("news_btn",lang),callback_data=f"news:{sym}")],
-        [_btn(t("refs_btn",lang),callback_data=f"refs:{source}")],
-        [_btn(t("vip_btn",lang),url=VIP_INVITE_LINK)],
-        [_btn(t("free_btn",lang),url=CHANNEL_LINK)],
-        [_btn(t("contact_btn",lang),url=CONTACT_URL)]
-    ])
+    # FREE channel signals stay clean; VIP invitation lives in one pinned channel post.
+    return None
 
 def keyboard_vip(sym,tf,source="binance_fut",lang="en"):
-    return InlineKeyboardMarkup([
-        [_btn(t("risk_btn",lang),callback_data=f"calc_risk:{sym}"),_btn(t("port_btn",lang),callback_data=f"add_port:{sym}")],
-        [_btn("📤 مشاركة الصفقة" if lang=="ar" else "📤 Share Trade",callback_data=f"share:{sym}"),_btn(t("news_btn",lang),callback_data=f"news:{sym}")],
-        [_btn(t("refs_btn",lang),callback_data=f"refs:{source}")],
-        [_btn("📋 القائمة" if lang=="ar" else "📋 Menu",callback_data="vip_menu")],
-        [_btn(t("chart_btn",lang),callback_data=f"chart:{sym}")],
-        [_btn(t("refresh_btn",lang),callback_data=f"tf:{sym}:{tf}")]])
+    return InlineKeyboardMarkup([[
+        _btn("💎 جميع ميزات وخصائص VIP" if lang=="ar" else "💎 VIP FEATURES & BENEFITS",
+             callback_data="vip_features")
+    ]])
 
 def keyboard_admin(sym,tf,source="binance_fut",lang="en"):
     ar = (lang == "ar")
@@ -3815,46 +3787,40 @@ def track_signal(res,shadow=False):
     with store.lock: store.data["signals"].append(p); store.save("signals")
     return p
 
-async def publish(bot,res,vip=True,free=False,admin_copy=False):
-    """VIP: text + (TradingView-style chart when a pattern exists / A trade). FREE: text only. Failures never block the other channel."""
-    if res.get("wait"): return []
-    sent=[]; source=res.get("source","binance_fut")
-    text_vip=caption_core(res,tier="vip",lang="ar"); text_free=caption_core(res,tier="free",lang="ar")
-    copy_text=build_copy_post(res)
-    st=grade_history_stats(res.get("grade")); admin_extra=""
-    if st and st["n"]>=5:
-        admin_extra=f"\n📊 [أدمن] درجة {res.get('grade')}: نجاح تاريخي {st['rate']}% من {st['n']} صفقة"
+def _remember_free_post(message):
+    if not message: return
     try:
-        kb_v=keyboard_vip(res["sym"],res["tf"],source,"ar"); kb_f=keyboard_free(res["sym"],res["tf"],source,"ar")
+        rec={"message_id":int(message.message_id),"created_at":now_s()}
+        with store.lock:
+            rows=store.data.setdefault("settings",{}).setdefault("free_channel_posts",[])
+            rows.append(rec); store.data["settings"]["free_channel_posts"]=rows[-500:]
+            store.save("settings")
+    except Exception as ex: log.debug("remember free post: %s",ex)
+
+async def publish(bot,res,vip=True,free=False,admin_copy=False):
+    """One clean signal image per channel, with concise caption and no extra chart/text duplicate."""
+    if res.get("wait"): return []
+    sent=[]
+    try:
+        card=await asyncio.to_thread(render_trade_card,res,"vip" if vip else "free")
+        data=card.getvalue()
         if vip and VIP_CHANNEL_ID:
             try:
-                await bot.send_message(VIP_CHANNEL_ID,text_vip[:4000],parse_mode=ParseMode.HTML,protect_content=PROTECT,
-                                       reply_markup=kb_v,link_preview_options=NO_PREVIEW)
-                sent.append("VIP_TEXT")
-            except Exception as e: log.warning("vip text: %s",e)
-            if VIP_CHART_MODE!="never":
-                try:
-                    img,pats=await asyncio.to_thread(build_tv_for,res["sym"],res["tf"],res)
-                    real=[p for p in pats if not str(p.get("name","")).startswith(("Trend","Range"))]
-                    if VIP_CHART_MODE=="always" or real or res.get("grade") in ("A+","A"):
-                        await bot.send_photo(VIP_CHANNEL_ID,img,caption=tv_caption(res["sym"],res["tf"],pats)[:1000],
-                                             parse_mode=ParseMode.HTML,protect_content=PROTECT,reply_markup=kb_v)
-                        sent.append("VIP_CHART")
-                except Exception as e: log.debug("vip chart skip: %s",e)
+                await bot.send_photo(VIP_CHANNEL_ID,photo=io.BytesIO(data),caption=caption_vip_ar(res)[:1000],
+                    parse_mode=ParseMode.HTML,protect_content=PROTECT,
+                    reply_markup=keyboard_vip(res["sym"],res["tf"],res.get("source","binance_fut"),"ar"))
+                sent.append("VIP_SIGNAL")
+            except Exception as e: log.warning("vip signal: %s",e)
         if free and CHANNEL_ID:
             try:
-                await bot.send_message(CHANNEL_ID,text_free[:4000],parse_mode=ParseMode.HTML,protect_content=PROTECT,
-                                       reply_markup=kb_f,link_preview_options=NO_PREVIEW)
-                sent.append("FREE_TEXT")
-            except Exception as e: log.warning("free text: %s",e)
+                msg=await bot.send_photo(CHANNEL_ID,photo=io.BytesIO(data),caption=caption_free_ar(res)[:1000],
+                    parse_mode=ParseMode.HTML,protect_content=PROTECT,reply_markup=None)
+                _remember_free_post(msg)
+                sent.append("FREE_SIGNAL")
+            except Exception as e: log.warning("free signal: %s",e)
         if admin_copy and ADMIN_ID:
-            try:
-                await bot.send_message(ADMIN_ID,(copy_text+admin_extra)[:4000],parse_mode=ParseMode.HTML,link_preview_options=NO_PREVIEW)
-            except Exception as _ex: log.debug("admin copy: %s",_ex)
-            try:
-                card=await asyncio.to_thread(render_trade_card,res,"admin")
-                await bot.send_photo(ADMIN_ID,card)
-            except Exception as _ex: log.debug("admin card: %s",_ex)
+            try: await bot.send_message(ADMIN_ID,build_copy_post(res)[:4000],parse_mode=ParseMode.HTML,link_preview_options=NO_PREVIEW)
+            except Exception as ex: log.debug("admin copy: %s",ex)
     except Exception as e:
         sent.append(f"err:{str(e)[:40]}")
     return sent
@@ -3906,32 +3872,25 @@ def _ts_lines(res):
     if conf: out.append(conf)
     return out
 
-def caption_free_ar(res):
-    """Minimal clean layout per owner request: direction+coin, entry, stop, targets, a short VIP nudge, risk line. No boxes/extra decoration."""
-    lv=res["lv"]; sym=res["sym"]; side=res["side"]; grade=res.get("grade","C")
-    cl=coin_link(sym,res.get("source","binance_fut"))
+def _signal_caption(res, tier="vip"):
+    lv=res["lv"]; sym=res["sym"]; side=res["side"]
     word="LONG" if side==1 else "SHORT"
-    icon="🟢" if side==1 else "🔴"
-    lines=[f"{icon} <b>{word}</b> · <a href='{cl}'>#{sym}/USDT</a>","",
-           f"الدخول: <code>{fmt(lv['entry'])}</code>",f"الوقف: <code>{fmt(lv['sl'])}</code>",""]
-    lines+=sys_ref_lines(lv,FREE_TP_COUNT)
-    if grade=="C":
-        lines+=["","⚠️ فرصة مراقبة (C) — مخاطرة أعلى، استخدم نصف حجمك المعتاد أو أقل."]
-    lines+=["",f"💎 VIP: هدف رابع + سبقية بالوقت → {VIP_INVITE_LINK}",
-            "",RISK_WARNING_AR]
+    lines=[f"{'🟢' if side==1 else '🔴'} <b>{word}</b> · <b>#{sym}/USDT</b>", "",
+           f"➡️ Entry: <code>{fmt(lv['entry'])}</code>"]
+    for i,tp in enumerate((lv.get("tps") or [])[:4],1):
+        mark=" ✅" if tp.get("hit") else ""
+        lines.append(f"🎯 Target {i}: <code>{fmt(tp['px'])}</code>{mark}")
+    lines.append(f"🛑 Stop Loss: <code>{fmt(lv['sl'])}</code>")
+    if tier=="free" and res.get("free_mirror"):
+        lines += ["", "🔁 نسخة مجانية من إشارة VIP"]
+    lines += ["", RISK_WARNING_AR]
     return "\n".join(lines)
 
+def caption_free_ar(res):
+    return _signal_caption(res,"free")
+
 def caption_vip_ar(res):
-    """Minimal clean layout per owner request: direction+coin, entry, stop, all targets, risk line. No boxes/extra decoration."""
-    lv=res["lv"]; sym=res["sym"]; side=res["side"]
-    cl=coin_link(sym,res.get("source","binance_fut"))
-    word="LONG" if side==1 else "SHORT"
-    icon="🟢" if side==1 else "🔴"
-    lines=[f"{icon} <b>{word}</b> · <a href='{cl}'>#{sym}/USDT</a>","",
-           f"الدخول: <code>{fmt(lv['entry'])}</code>",f"الوقف: <code>{fmt(lv['sl'])}</code>",""]
-    lines+=sys_ref_lines(lv,VIP_TP_COUNT)
-    lines+=["",RISK_WARNING_AR]
-    return "\n".join(lines)
+    return _signal_caption(res,"vip")
 
 def vip_result_teaser(coin,side,e,trade):
     """FREE-channel post about a VIP trade: coin, direction and outcome only (never entry/levels). Losses are always included."""
@@ -3953,24 +3912,18 @@ async def _send_photo_safe(bot,chat,data):
     except Exception as ex: log.warning("result photo %s: %s",chat,str(ex)[:80])
 
 async def _announce_event(bot,coin,tf,side,e,R,trade):
-    """Route one tracker event: VIP gets everything of its trades; FREE gets its own trades (3 targets) and teasers for VIP trades."""
+    """Publish one clean update only when a target or the stop loss is reached."""
     tier=trade.get("tier","both"); k=e["kind"]; j=int(e.get("j") or 0)
-    to_vip=tier in ("vip","both"); to_free=tier in ("free","both")
+    if k not in ("TP","SL"): return
+    to_vip=tier in ("vip","both")
+    to_free=(tier=="free") or bool(trade.get("free_mirror_published"))
     free_event=to_free and not (k=="TP" and j>FREE_TP_COUNT)
-    if k in ("TP","SL","BE","TRAIL","TIME") and (to_vip or (tier=="free" and free_event)):
-        try:
-            data=(await asyncio.to_thread(render_result_card,coin,tf,side,e,trade)).getvalue()
-            if to_vip and VIP_CHANNEL_ID: await _send_photo_safe(bot,VIP_CHANNEL_ID,data)
-            if tier=="free" and free_event and CHANNEL_ID: await _send_photo_safe(bot,CHANNEL_ID,data)
-        except Exception: log.exception("result card")
     if to_vip:
         msg=event_text(coin,tf,side,e,R,"vip",trade=trade)
         if msg: await notify_both(bot,msg,protect=True)
     if free_event and CHANNEL_ID:
         msg=free_event_text(coin,tf,side,e,R,trade)
         if msg: await notify_free(bot,msg)
-    if tier=="vip" and VIP_RESULTS_IN_FREE and CHANNEL_ID and k in ("TP","SL","BE","TRAIL","TIME"):
-        await notify_free(bot,vip_result_teaser(coin,side,e,trade))
 
 # One process-wide, symbol-level publication reservation. Prevents LONG/SHORT races
 # when the autoposter, TrendSpider worker, or an admin command try to publish together.
@@ -3994,28 +3947,107 @@ def _release_symbol_publication(res):
     with _PUBLISH_RESERVATION_LOCK:
         _PUBLISHING_SYMBOLS.discard(sym)
 
+def _queue_free_mirror(res,trade):
+    """Persist a 15-minute FREE copy so Railway restarts do not lose scheduled posts."""
+    if not CHANNEL_ID or not trade: return
+    payload={k:res.get(k) for k in ("sym","side","tf","source","grade","score","setup","bar_t","lv")}
+    item={"trade_id":trade.get("id"),"due_at":now_s()+FREE_MIRROR_DELAY_SECONDS,
+          "payload":payload,"state":"pending","attempts":0}
+    with store.lock:
+        q=store.data.setdefault("settings",{}).setdefault("free_mirror_queue",[])
+        if not any(x.get("trade_id")==item["trade_id"] for x in q): q.append(item)
+        trade["free_mirror_published"]=False
+        store.save("settings","signals")
+
+async def free_mirror_loop(app):
+    """Send due FREE mirrors once; skip stale closed trades and recover pending items after restart."""
+    await asyncio.sleep(8)
+    while True:
+        try:
+            with store.lock:
+                q=store.data.setdefault("settings",{}).setdefault("free_mirror_queue",[])
+                due=[dict(x) for x in q if x.get("state")=="pending" and int(x.get("due_at",0))<=now_s()]
+            for item in due:
+                trade_id=item.get("trade_id")
+                with store.lock:
+                    trade=next((p for p in store.data["signals"] if p.get("id")==trade_id),None)
+                    trade_copy=dict(trade) if trade else None
+                if not trade_copy:
+                    state="skipped"
+                elif trade_copy.get("state") not in ("open","pending"):
+                    try:
+                        result_kind={"SL":"SL","TP":"TP","BE":"BE","TRAIL":"TRAIL","TIME":"TIME"}.get(trade_copy.get("result"),"TIME")
+                        hit_count=sum(1 for tp in (trade_copy.get("tps") or []) if tp.get("hit"))
+                        await notify_free(app.bot,vip_result_teaser(trade_copy.get("coin","?"),trade_copy.get("side",1),{"kind":result_kind,"j":max(1,hit_count)},trade_copy))
+                    except Exception: pass
+                    state="skipped"
+                else:
+                    payload=dict(item.get("payload") or {})
+                    lv=dict(payload.get("lv") or {})
+                    lv["entry"]=trade_copy.get("fill") or trade_copy.get("entry") or lv.get("entry")
+                    lv["sl"]=trade_copy.get("sl",lv.get("sl"))
+                    lv["tps"]=[dict(x) for x in (trade_copy.get("tps") or lv.get("tps") or [])[:4]]
+                    payload["lv"]=lv; payload["free_mirror"]=True
+                    payload["tier"]="free"
+                    sent=await publish(app.bot,payload,vip=False,free=True,admin_copy=False)
+                    if _sent_ok(sent,"FREE_"):
+                        with store.lock:
+                            for p0 in store.data["signals"]:
+                                if p0.get("id")==trade_id: p0["free_mirror_published"]=True
+                            store.save("signals")
+                        day_counter_inc("free")
+                        state="sent"
+                    else:
+                        state="retry"
+                with store.lock:
+                    q2=store.data.setdefault("settings",{}).setdefault("free_mirror_queue",[])
+                    for x in q2:
+                        if x.get("trade_id")==trade_id and x.get("state")=="pending":
+                            if state=="retry":
+                                x["attempts"]=int(x.get("attempts",0))+1
+                                if x["attempts"]>=12: x["state"]="failed"
+                                else: x["due_at"]=now_s()+300
+                            else: x["state"]=state
+                    store.save("settings")
+                try: await asyncio.to_thread(store.flush)
+                except Exception: pass
+        except asyncio.CancelledError: raise
+        except Exception: log.exception("free mirror queue")
+        await asyncio.sleep(10)
+
 async def dispatch_signal(bot,res,admin_copy=True):
-    """Single guarded publishing path. A symbol can have only one active/pending alert, regardless of side."""
-    res=dict(res)                                     # never mutate the shared analysis cache
-    tier=route_tier(res); res["tier"]=tier
+    """VIP publishes first; matching FREE copy is durably queued for 15 minutes later."""
+    res=dict(res)
+    tier=route_tier(res)
     reserved,reason=_reserve_symbol_publication(res)
     if not reserved:
         log.warning("signal publish blocked %s %s: %s",res.get("sym"),"LONG" if int(res.get("side",1))>0 else "SHORT",reason)
         return tier,[],False,res
     try:
-        if tier=="free": res["lv"]=_lv_with_n_tps(res["lv"],FREE_TP_COUNT)
-        sent=await publish(bot,res,vip=tier in ("vip","both"),free=tier in ("free","both"),admin_copy=admin_copy)
-        vip_ok=_sent_ok(sent,"VIP_"); free_ok=_sent_ok(sent,"FREE_")
-        ok=vip_ok if tier=="vip" else (free_ok if tier=="free" else (vip_ok or free_ok))
-        if ok:
-            # Count and persist only after Telegram confirms a successful send.
-            if tier in ("vip","both") and vip_ok: day_counter_inc("vip")
-            if tier in ("free","both") and free_ok: day_counter_inc("free")
-            if tier=="both" and vip_ok: day_counter_inc("vip_b")
+        if tier in ("vip","both"):
+            # Track the trade as VIP; FREE receives its own delayed mirror, not an immediate duplicate.
+            res["tier"]="vip"
+            sent=await publish(bot,res,vip=True,free=False,admin_copy=admin_copy)
+            vip_ok=_sent_ok(sent,"VIP_")
+            if not vip_ok: return tier,sent,False,res
+            if tier in ("vip","both"): day_counter_inc("vip")
+            if tier=="both": day_counter_inc("vip_b")
+            tracked=_mark_posted(res)
+            _queue_free_mirror(res,tracked)
+            try: await asyncio.to_thread(store.flush)
+            except Exception as _ex: log.debug("counter flush: %s",_ex)
+            return tier,sent,True,res
+        # C/ordinary FREE-only signals are published immediately, without a VIP mirror.
+        res["tier"]="free"
+        res["lv"]=_lv_with_n_tps(res["lv"],FREE_TP_COUNT)
+        sent=await publish(bot,res,vip=False,free=True,admin_copy=admin_copy)
+        free_ok=_sent_ok(sent,"FREE_")
+        if free_ok:
+            day_counter_inc("free")
             _mark_posted(res)
             try: await asyncio.to_thread(store.flush)
             except Exception as _ex: log.debug("counter flush: %s",_ex)
-        return tier,sent,ok,res
+        return tier,sent,free_ok,res
     finally:
         _release_symbol_publication(res)
 
@@ -4101,12 +4133,13 @@ def _can_post(r):
 
 def _mark_posted(r):
     key=f"{r['sym']}:{r['tf']}:{r['bar_t']}"
-    track_signal(r)
+    tracked=track_signal(r)
     with store.lock:
         store.data["posted"][key]=now_s()
         cut=now_s()-14*DAY
         store.data["posted"]={k:v for k,v in store.data["posted"].items() if v>cut}
         store.save("posted")
+    return tracked
 
 
 def _sent_ok(sent,prefix):
@@ -5266,6 +5299,68 @@ async def cmd_vip(update,ctx):
         [_btn("🆓 قناة التوصيات المجانية",url=CHANNEL_LINK)],
         [_btn("📞 تواصل معنا",url=CONTACT_URL)]])
     await update.message.reply_text(build_vip_page(),reply_markup=kb)
+
+
+async def _is_channel_admin_user(update):
+    u=update.effective_user
+    return bool(u and ADMIN_ID and u.id==ADMIN_ID)
+
+async def cmd_pinfreeinfo(update,ctx):
+    if not await _is_channel_admin_user(update): return
+    if not CHANNEL_ID:
+        await update.message.reply_text("CHANNEL_ID غير مضبوط في Railway"); return
+    body=("💎 <b>RYMA CRYPTO VIP</b>\n\n"
+          "ماذا ستحصل عليه عند الانضمام؟\n"
+          "✅ إشارات Futures حصرية وتحليلات إضافية\n"
+          "✅ دخول واحد + أربعة أهداف + وقف خسارة واحد\n"
+          "✅ متابعة تحقق الأهداف والوقف\n"
+          "✅ رادارات الفرص والحيتان والسيولة والشورت\n"
+          "✅ تنبيهات VIP وميزات إضافية\n\n"
+          "📩 الأسعار والتفاصيل عبر التواصل المباشر.\n"
+          "⚠️ لا توجد أرباح مضمونة؛ التداول ينطوي على مخاطر.")
+    kb=InlineKeyboardMarkup([[_btn("💎 كيف أشترك في VIP وما المميزات؟",callback_data="free_vip_info")]])
+    try:
+        msg=await ctx.bot.send_message(CHANNEL_ID,body,parse_mode=ParseMode.HTML,reply_markup=kb,protect_content=PROTECT)
+        await ctx.bot.pin_chat_message(CHANNEL_ID,msg.message_id,disable_notification=True)
+        await update.message.reply_text("✅ نُشر وثُبّت منشور تعريف VIP في القناة المجانية.")
+    except Exception as e: await update.message.reply_text(f"تعذر النشر/التثبيت: {str(e)[:180]}")
+
+
+async def cmd_clearfree(update,ctx):
+    if not await _is_channel_admin_user(update): return
+    if not CHANNEL_ID:
+        await update.message.reply_text("CHANNEL_ID غير مضبوط في Railway"); return
+    with store.lock:
+        rows=list(store.data.setdefault("settings",{}).get("free_channel_posts",[]))
+    deleted=skipped=failed=0; keep=[]
+    for rec in rows:
+        mid=int(rec.get("message_id",0) or 0); created=int(rec.get("created_at",0) or 0)
+        if not mid: continue
+        if now_s()-created>47*3600:
+            skipped+=1; keep.append(rec); continue
+        try:
+            await ctx.bot.delete_message(CHANNEL_ID,mid); deleted+=1
+        except Exception:
+            failed+=1; keep.append(rec)
+    with store.lock:
+        store.data.setdefault("settings",{})["free_channel_posts"]=keep
+        store.save("settings")
+    await update.message.reply_text(
+        f"🧹 انتهى التنظيف: حذف {deleted} منشوراً من منشورات البوت.\n"
+        f"تجاوز {skipped} منشوراً أقدم من حد الحذف، وفشل حذف {failed}.\n\n"
+        "ملاحظة: لا يستطيع Bot API جلب أو حذف كامل تاريخ القناة؛ المنشورات القديمة غير المسجلة تُحذف من إدارة Telegram يدوياً.")
+
+async def cmd_pinvipinfo(update,ctx):
+    if not await _is_channel_admin_user(update): return
+    if not VIP_CHANNEL_ID:
+        await update.message.reply_text("VIP_CHANNEL_ID غير مضبوط في Railway"); return
+    body=build_vip_page()
+    kb=InlineKeyboardMarkup([[_btn("💎 جميع ميزات وخصائص VIP",callback_data="vip_features")]])
+    try:
+        msg=await ctx.bot.send_message(VIP_CHANNEL_ID,body,reply_markup=kb,protect_content=PROTECT)
+        await ctx.bot.pin_chat_message(VIP_CHANNEL_ID,msg.message_id,disable_notification=True)
+        await update.message.reply_text("✅ نُشر وثُبّت منشور ميزات VIP.")
+    except Exception as e: await update.message.reply_text(f"تعذر النشر/التثبيت: {str(e)[:180]}")
 
 async def cmd_menu(update,ctx):
     touch_user(update.effective_user,"/menu")
@@ -6941,11 +7036,21 @@ async def cb_handler(update,ctx):
         add_vip(u.id,1)
         await q.message.reply_text("🎉 تجربة VIP 24 ساعة!",
             reply_markup=InlineKeyboardMarkup([[_btn("📋 البدء",callback_data="vip_menu")]])); return
-    if q.data=="vip_menu":
+    if q.data in ("vip_menu","vip_features"):
         u=q.from_user; rec=store.data["users"].get(str(u.id),{}); st,_=user_status(u.id,rec)
         if st not in ("admin","vip","trial","warning"):
-            await q.message.reply_text("🔒 VIP فقط"); return
-        await q.message.reply_text(build_vip_menu_text(),reply_markup=keyboard_vip_menu()); return
+            try: await ctx.bot.send_message(u.id,build_vip_page(),reply_markup=InlineKeyboardMarkup([[_btn("💎 الانضمام إلى VIP",url=VIP_INVITE_LINK)]]))
+            except Exception: await q.answer("افتح البوت واضغط Start أولاً",show_alert=True)
+            return
+        try: await ctx.bot.send_message(u.id,build_vip_menu_text(),reply_markup=keyboard_vip_menu())
+        except Exception: await q.answer("افتح البوت واضغط Start أولاً",show_alert=True)
+        return
+    if q.data=="free_vip_info":
+        u=q.from_user
+        try:
+            await ctx.bot.send_message(u.id,build_vip_page(),reply_markup=InlineKeyboardMarkup([[_btn("💎 الانضمام إلى VIP",url=VIP_INVITE_LINK)],[_btn("📞 تواصل معنا",url=CONTACT_URL)]]))
+        except Exception: await q.answer("افتح البوت واضغط Start أولاً",show_alert=True)
+        return
     if q.data.startswith("vip_cmd_args:"):
         key=q.data.split(":",1)[1]
         u=q.from_user; rec=store.data["users"].get(str(u.id),{}); st,_=user_status(u.id,rec)
@@ -7613,6 +7718,7 @@ async def post_init(app):
                 _trendspider_queue=None
     app.bot_data["tasks"] += [
         asyncio.create_task(autopost_loop(app)),asyncio.create_task(tracker_loop(app)),
+        asyncio.create_task(free_mirror_loop(app)),
         asyncio.create_task(predict_loop(app)),asyncio.create_task(market_summary_loop(app)),
         *([asyncio.create_task(short_free_loop(app))] if SHORT_FREE_LOOP else []),asyncio.create_task(alpha_summary_loop(app)),
         asyncio.create_task(bottoms_auto_loop(app)),
@@ -7655,6 +7761,7 @@ def main():
         ("shortsradar",cmd_shorts_radar),("alpha",cmd_alpha),("why",cmd_why),
         ("golden",cmd_golden),("share",cmd_share),
         ("portfolio",cmd_portfolio),("alpha_v2",cmd_alpha_radar_v2),
+        ("pinfreeinfo",cmd_pinfreeinfo),("pinvipinfo",cmd_pinvipinfo),("clearfree",cmd_clearfree),
         ("patterns",cmd_patterns),("neon",cmd_neon),
         ("points",cmd_points),("myref",cmd_myref),("addpoints",cmd_addpoints),("radar",cmd_radar),("spot",cmd_spot),("plan",cmd_plan),
         ("btdiag",cmd_btdiag),("exportdata",cmd_exportdata),("fear",cmd_fear),("market",cmd_market),("top",cmd_top),("tools",cmd_tools),("risk",cmd_riskcalc)]
