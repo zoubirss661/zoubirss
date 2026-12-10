@@ -282,7 +282,7 @@ SCALP_STOP_PCT=(0.25,3.0)           # stop distance clamp, % of price
 SCALP_BE_R=0.05
 FUNDING_8H=0.0001                                                # funding estimate charged per 8h held (live + /bt)
 ALLOW_C_POSTS=True  # publish grade-C forming/watch alerts with an explicit higher-risk disclaimer
-FREE_TP_COUNT=4; VIP_TP_COUNT=4                                  # RC8: FREE and VIP both get all 4 targets (trimming changed the tracked trade)
+FREE_TP_COUNT=2; VIP_TP_COUNT=4                                  # FREE gets 2 targets; VIP gets all 4
 VIP_B_PER_DAY=_int("VIP_B_PER_DAY",0); VIP_B_MIN_SCORE=_int("VIP_B_MIN_SCORE",7)   # best B setups are ALSO sent to VIP (4 targets)
 VIP_RESULTS_IN_FREE=_e("VIP_RESULTS_IN_FREE","1")=="1"         # mirror VIP results (wins AND losses) into FREE as teasers
 VIP_CHART_MODE=_e("VIP_CHART_MODE","pattern").lower()           # pattern = chart only for A trades / when a pattern is detected
@@ -2711,12 +2711,15 @@ def grade_history_stats(grade=None, limit=500):
 def format_trade_card(p,event_kind=None,event_data=None,tier="vip"):
     side=p.get("side",1); side_lbl="LONG" if side==1 else "SHORT"
     coin=p.get("coin") or p.get("sym") or "?"
-    tps=(p.get("tps") or [])[:4]
+    limit=FREE_TP_COUNT if tier=="free" else VIP_TP_COUNT
+    tps=(p.get("tps") or [])[:limit]
     lines=[f"{'🟢' if side==1 else '🔴'} <b>{coin}/USDT · {side_lbl}</b>",
            f"➡️ Entry: <code>{fmt(p.get('fill') or p.get('entry') or 0)}</code>"]
     for i,tp in enumerate(tps,1):
         lines.append(f"🎯 Target {i}: <code>{fmt(tp.get('px',0))}</code>{' ✅' if tp.get('hit') else ''}")
     lines.append(f"🛑 Stop Loss: <code>{fmt(p.get('sl',0))}</code>")
+    if event_kind=="TP": lines.append(f"📌 تحديث: تحقق الهدف {int((event_data or {}).get('j') or 0)}")
+    elif event_kind=="SL": lines.append("📌 تحديث: تم الوصول إلى وقف الخسارة")
     if p.get("state")=="closed":
         labels={"TP":"✅ اكتملت الأهداف","SL":"🛑 تحقق وقف الخسارة","BE":"🔒 إغلاق عند التعادل",
                 "TRAIL":"🔁 إغلاق بالوقف المتحرك","TIME":"⏱ انتهاء مدة الصفقة",
@@ -2725,17 +2728,9 @@ def format_trade_card(p,event_kind=None,event_data=None,tier="vip"):
     return "\n".join(lines)
 
 def event_text(coin,tf,side,e,R,tier="free",trade=None):
-    """One compact, non-duplicated target/stop update; never repost the full signal."""
+    """Full refreshed trade card after each target/stop event."""
     if trade is None: return None
-    k=e.get("kind"); direction="LONG" if side==1 else "SHORT"
-    head=f"<b>#{coin}/USDT · {direction}</b>"
-    if k=="TP":
-        j=int(e.get("j") or 0); tps=trade.get("tps") or []
-        px=(tps[j-1].get("px") if 0<j<=len(tps) else e.get("px"))
-        return f"{head}\n🎯 Target {j} reached: <code>{fmt(px or 0)}</code> ✅"
-    if k=="SL":
-        return f"{head}\n🛑 Stop Loss reached: <code>{fmt(trade.get('sl') or e.get('px') or 0)}</code>"
-    return None
+    return format_trade_card(trade,event_kind=e.get("kind"),event_data=e,tier=tier)
 
 def _build_daily_lists(force_side=None):
     """يبني دائماً حتى 2 LONG و 2 SHORT قدر الإمكان (A+/A/B أولاً ثم C كاحتياطي)."""
@@ -3797,35 +3792,28 @@ def _remember_free_post(message):
             store.save("settings")
     except Exception as ex: log.debug("remember free post: %s",ex)
 
-async def publish(bot,res,vip=True,free=False,admin_copy=False,ids=None):
-    """One clean signal image per channel, with concise caption and no extra chart/text duplicate.
-    ids (optional dict) receives the Telegram message_id of each posted card so the tracker can EDIT it in place."""
+async def publish(bot,res,vip=True,free=False,admin_copy=False):
+    """VIP keeps its chart card; FREE receives a clean text-only signal."""
     if res.get("wait"): return []
     sent=[]
-    try:
-        card=await asyncio.to_thread(render_trade_card,res,"vip" if vip else "free")
-        data=card.getvalue()
-        if vip and VIP_CHANNEL_ID:
-            try:
-                vmsg=await bot.send_photo(VIP_CHANNEL_ID,photo=io.BytesIO(data),caption=caption_vip_ar(res)[:1000],
-                    parse_mode=ParseMode.HTML,protect_content=PROTECT,
-                    reply_markup=keyboard_vip(res["sym"],res["tf"],res.get("source","binance_fut"),"ar"))
-                if ids is not None: ids["vip_msg_id"]=int(vmsg.message_id)
-                sent.append("VIP_SIGNAL")
-            except Exception as e: log.warning("vip signal: %s",e)
-        if free and CHANNEL_ID:
-            try:
-                msg=await bot.send_photo(CHANNEL_ID,photo=io.BytesIO(data),caption=caption_free_ar(res)[:1000],
-                    parse_mode=ParseMode.HTML,protect_content=PROTECT,reply_markup=None)
-                _remember_free_post(msg)
-                if ids is not None: ids["free_msg_id"]=int(msg.message_id)
-                sent.append("FREE_SIGNAL")
-            except Exception as e: log.warning("free signal: %s",e)
-        if admin_copy and ADMIN_ID:
-            try: await bot.send_message(ADMIN_ID,build_copy_post(res)[:4000],parse_mode=ParseMode.HTML,link_preview_options=NO_PREVIEW)
-            except Exception as ex: log.debug("admin copy: %s",ex)
-    except Exception as e:
-        sent.append(f"err:{str(e)[:40]}")
+    if vip and VIP_CHANNEL_ID:
+        try:
+            card=await asyncio.to_thread(render_trade_card,res,"vip")
+            await bot.send_photo(VIP_CHANNEL_ID,photo=io.BytesIO(card.getvalue()),caption=caption_vip_ar(res)[:1000],
+                parse_mode=ParseMode.HTML,protect_content=PROTECT,
+                reply_markup=keyboard_vip(res["sym"],res["tf"],res.get("source","binance_fut"),"ar"))
+            sent.append("VIP_SIGNAL")
+        except Exception as e: log.warning("vip signal: %s",e)
+    if free and CHANNEL_ID:
+        try:
+            msg=await bot.send_message(CHANNEL_ID,caption_free_ar(res)[:4000],
+                parse_mode=ParseMode.HTML,protect_content=PROTECT,link_preview_options=NO_PREVIEW)
+            _remember_free_post(msg)
+            sent.append("FREE_SIGNAL")
+        except Exception as e: log.warning("free signal: %s",e)
+    if admin_copy and ADMIN_ID:
+        try: await bot.send_message(ADMIN_ID,build_copy_post(res)[:4000],parse_mode=ParseMode.HTML,link_preview_options=NO_PREVIEW)
+        except Exception as ex: log.debug("admin copy: %s",ex)
     return sent
 
 
@@ -3880,7 +3868,8 @@ def _signal_caption(res, tier="vip"):
     word="LONG" if side==1 else "SHORT"
     lines=[f"{'🟢' if side==1 else '🔴'} <b>{word}</b> · <b>#{sym}/USDT</b>", "",
            f"➡️ Entry: <code>{fmt(lv['entry'])}</code>"]
-    for i,tp in enumerate((lv.get("tps") or [])[:4],1):
+    limit=FREE_TP_COUNT if tier=="free" else VIP_TP_COUNT
+    for i,tp in enumerate((lv.get("tps") or [])[:limit],1):
         mark=" ✅" if tp.get("hit") else ""
         lines.append(f"🎯 Target {i}: <code>{fmt(tp['px'])}</code>{mark}")
     lines.append(f"🛑 Stop Loss: <code>{fmt(lv['sl'])}</code>")
@@ -3914,41 +3903,23 @@ async def _send_photo_safe(bot,chat,data):
     try: await bot.send_photo(chat,io.BytesIO(data),protect_content=PROTECT)
     except Exception as ex: log.warning("result photo %s: %s",chat,str(ex)[:80])
 
-def live_card_caption(trade, tier="vip"):
-    """The single signal card, rendered with the current state: Entry, Stop, each Target ticked when hit, final result when closed. Same message is edited, never reposted."""
-    p=dict(trade)
-    if tier=="free": p["tps"]=(p.get("tps") or [])[:FREE_TP_COUNT]
-    return format_trade_card(p,tier=tier)+"\n\n"+RISK_WARNING_AR
-
-async def _edit_signal_card(bot,chat_id,msg_id,caption,reply_markup=None):
-    try:
-        await bot.edit_message_caption(chat_id=chat_id,message_id=int(msg_id),caption=caption[:1024],
-            parse_mode=ParseMode.HTML,reply_markup=reply_markup)
-    except Exception as ex:
-        if "not modified" not in str(ex).lower(): log.warning("edit signal card: %s",ex)
-
 async def _announce_event(bot,coin,tf,side,e,R,trade):
-    """Target or stop reached: edit the existing signal card in place (no new message, no repeated signal)."""
+    """Publish one clean update only when a target or the stop loss is reached."""
     tier=trade.get("tier","both"); k=e["kind"]; j=int(e.get("j") or 0)
     if k not in ("TP","SL"): return
     to_vip=tier in ("vip","both")
     to_free=(tier=="free") or bool(trade.get("free_mirror_published"))
     free_event=to_free and not (k=="TP" and j>FREE_TP_COUNT)
-    sym=trade.get("coin") or coin
-    src=trade.get("source","binance_fut")
-    if to_vip and VIP_CHANNEL_ID and trade.get("vip_msg_id"):
-        await _edit_signal_card(bot,VIP_CHANNEL_ID,trade["vip_msg_id"],
-            live_card_caption(trade,"vip"),keyboard_vip(sym,trade.get("tf",tf),src,"ar"))
-    elif to_vip:
-        # trades opened before this version have no stored message id: keep the old behaviour for them
+    if to_vip and VIP_CHANNEL_ID:
         msg=event_text(coin,tf,side,e,R,"vip",trade=trade)
-        if msg: await notify_both(bot,msg,protect=True)
+        if msg:
+            try: await bot.send_message(VIP_CHANNEL_ID,msg,parse_mode=ParseMode.HTML,protect_content=PROTECT,link_preview_options=NO_PREVIEW)
+            except Exception as ex: log.warning("VIP trade update: %s",str(ex)[:100])
     if free_event and CHANNEL_ID:
-        if trade.get("free_msg_id"):
-            await _edit_signal_card(bot,CHANNEL_ID,trade["free_msg_id"],live_card_caption(trade,"free"))
-        else:
-            msg=free_event_text(coin,tf,side,e,R,trade)
-            if msg: await notify_free(bot,msg)
+        msg=free_event_text(coin,tf,side,e,R,trade)
+        if msg:
+            try: await bot.send_message(CHANNEL_ID,msg,parse_mode=ParseMode.HTML,protect_content=PROTECT,link_preview_options=NO_PREVIEW)
+            except Exception as ex: log.warning("FREE trade update: %s",str(ex)[:100])
 
 # One process-wide, symbol-level publication reservation. Prevents LONG/SHORT races
 # when the autoposter, TrendSpider worker, or an admin command try to publish together.
@@ -4011,17 +3982,14 @@ async def free_mirror_loop(app):
                     lv=dict(payload.get("lv") or {})
                     lv["entry"]=trade_copy.get("fill") or trade_copy.get("entry") or lv.get("entry")
                     lv["sl"]=trade_copy.get("sl",lv.get("sl"))
-                    lv["tps"]=[dict(x) for x in (trade_copy.get("tps") or lv.get("tps") or [])[:4]]
+                    lv["tps"]=[dict(x) for x in (trade_copy.get("tps") or lv.get("tps") or [])[:FREE_TP_COUNT]]
                     payload["lv"]=lv; payload["free_mirror"]=True
                     payload["tier"]="free"
-                    mirror_ids={}
-                    sent=await publish(app.bot,payload,vip=False,free=True,admin_copy=False,ids=mirror_ids)
+                    sent=await publish(app.bot,payload,vip=False,free=True,admin_copy=False)
                     if _sent_ok(sent,"FREE_"):
                         with store.lock:
                             for p0 in store.data["signals"]:
-                                if p0.get("id")==trade_id:
-                                    p0["free_mirror_published"]=True
-                                    if mirror_ids.get("free_msg_id"): p0["free_msg_id"]=mirror_ids["free_msg_id"]
+                                if p0.get("id")==trade_id: p0["free_mirror_published"]=True
                             store.save("signals")
                         day_counter_inc("free")
                         state="sent"
@@ -4055,17 +4023,12 @@ async def dispatch_signal(bot,res,admin_copy=True):
         if tier in ("vip","both"):
             # Track the trade as VIP; FREE receives its own delayed mirror, not an immediate duplicate.
             res["tier"]="vip"
-            ids={}
-            sent=await publish(bot,res,vip=True,free=False,admin_copy=admin_copy,ids=ids)
+            sent=await publish(bot,res,vip=True,free=False,admin_copy=admin_copy)
             vip_ok=_sent_ok(sent,"VIP_")
             if not vip_ok: return tier,sent,False,res
             if tier in ("vip","both"): day_counter_inc("vip")
             if tier=="both": day_counter_inc("vip_b")
             tracked=_mark_posted(res)
-            if ids.get("vip_msg_id"):
-                with store.lock:
-                    tracked["vip_msg_id"]=ids["vip_msg_id"]
-                    store.save("signals")
             _queue_free_mirror(res,tracked)
             try: await asyncio.to_thread(store.flush)
             except Exception as _ex: log.debug("counter flush: %s",_ex)
@@ -5351,7 +5314,10 @@ async def cmd_pinfreeinfo(update,ctx):
           "✅ تنبيهات VIP وميزات إضافية\n\n"
           "📩 الأسعار والتفاصيل عبر التواصل المباشر.\n"
           "⚠️ لا توجد أرباح مضمونة؛ التداول ينطوي على مخاطر.")
-    kb=InlineKeyboardMarkup([[_btn("💎 كيف أشترك في VIP وما المميزات؟",callback_data="free_vip_info")]])
+    kb=InlineKeyboardMarkup([[
+        _btn("📋 مميزات VIP والتفاصيل",url="https://t.me/rym_rima1"),
+        _btn("💎 الاشتراك في VIP",url=VIP_INVITE_LINK)
+    ]])
     try:
         msg=await ctx.bot.send_message(CHANNEL_ID,body,parse_mode=ParseMode.HTML,reply_markup=kb,protect_content=PROTECT)
         await ctx.bot.pin_chat_message(CHANNEL_ID,msg.message_id,disable_notification=True)
