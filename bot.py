@@ -3797,8 +3797,9 @@ def _remember_free_post(message):
             store.save("settings")
     except Exception as ex: log.debug("remember free post: %s",ex)
 
-async def publish(bot,res,vip=True,free=False,admin_copy=False):
-    """One clean signal image per channel, with concise caption and no extra chart/text duplicate."""
+async def publish(bot,res,vip=True,free=False,admin_copy=False,ids=None):
+    """One clean signal image per channel, with concise caption and no extra chart/text duplicate.
+    ids (optional dict) receives the Telegram message_id of each posted card so the tracker can EDIT it in place."""
     if res.get("wait"): return []
     sent=[]
     try:
@@ -3806,9 +3807,10 @@ async def publish(bot,res,vip=True,free=False,admin_copy=False):
         data=card.getvalue()
         if vip and VIP_CHANNEL_ID:
             try:
-                await bot.send_photo(VIP_CHANNEL_ID,photo=io.BytesIO(data),caption=caption_vip_ar(res)[:1000],
+                vmsg=await bot.send_photo(VIP_CHANNEL_ID,photo=io.BytesIO(data),caption=caption_vip_ar(res)[:1000],
                     parse_mode=ParseMode.HTML,protect_content=PROTECT,
                     reply_markup=keyboard_vip(res["sym"],res["tf"],res.get("source","binance_fut"),"ar"))
+                if ids is not None: ids["vip_msg_id"]=int(vmsg.message_id)
                 sent.append("VIP_SIGNAL")
             except Exception as e: log.warning("vip signal: %s",e)
         if free and CHANNEL_ID:
@@ -3816,6 +3818,7 @@ async def publish(bot,res,vip=True,free=False,admin_copy=False):
                 msg=await bot.send_photo(CHANNEL_ID,photo=io.BytesIO(data),caption=caption_free_ar(res)[:1000],
                     parse_mode=ParseMode.HTML,protect_content=PROTECT,reply_markup=None)
                 _remember_free_post(msg)
+                if ids is not None: ids["free_msg_id"]=int(msg.message_id)
                 sent.append("FREE_SIGNAL")
             except Exception as e: log.warning("free signal: %s",e)
         if admin_copy and ADMIN_ID:
@@ -3911,19 +3914,41 @@ async def _send_photo_safe(bot,chat,data):
     try: await bot.send_photo(chat,io.BytesIO(data),protect_content=PROTECT)
     except Exception as ex: log.warning("result photo %s: %s",chat,str(ex)[:80])
 
+def live_card_caption(trade, tier="vip"):
+    """The single signal card, rendered with the current state: Entry, Stop, each Target ticked when hit, final result when closed. Same message is edited, never reposted."""
+    p=dict(trade)
+    if tier=="free": p["tps"]=(p.get("tps") or [])[:FREE_TP_COUNT]
+    return format_trade_card(p,tier=tier)+"\n\n"+RISK_WARNING_AR
+
+async def _edit_signal_card(bot,chat_id,msg_id,caption,reply_markup=None):
+    try:
+        await bot.edit_message_caption(chat_id=chat_id,message_id=int(msg_id),caption=caption[:1024],
+            parse_mode=ParseMode.HTML,reply_markup=reply_markup)
+    except Exception as ex:
+        if "not modified" not in str(ex).lower(): log.warning("edit signal card: %s",ex)
+
 async def _announce_event(bot,coin,tf,side,e,R,trade):
-    """Publish one clean update only when a target or the stop loss is reached."""
+    """Target or stop reached: edit the existing signal card in place (no new message, no repeated signal)."""
     tier=trade.get("tier","both"); k=e["kind"]; j=int(e.get("j") or 0)
     if k not in ("TP","SL"): return
     to_vip=tier in ("vip","both")
     to_free=(tier=="free") or bool(trade.get("free_mirror_published"))
     free_event=to_free and not (k=="TP" and j>FREE_TP_COUNT)
-    if to_vip:
+    sym=trade.get("coin") or coin
+    src=trade.get("source","binance_fut")
+    if to_vip and VIP_CHANNEL_ID and trade.get("vip_msg_id"):
+        await _edit_signal_card(bot,VIP_CHANNEL_ID,trade["vip_msg_id"],
+            live_card_caption(trade,"vip"),keyboard_vip(sym,trade.get("tf",tf),src,"ar"))
+    elif to_vip:
+        # trades opened before this version have no stored message id: keep the old behaviour for them
         msg=event_text(coin,tf,side,e,R,"vip",trade=trade)
         if msg: await notify_both(bot,msg,protect=True)
     if free_event and CHANNEL_ID:
-        msg=free_event_text(coin,tf,side,e,R,trade)
-        if msg: await notify_free(bot,msg)
+        if trade.get("free_msg_id"):
+            await _edit_signal_card(bot,CHANNEL_ID,trade["free_msg_id"],live_card_caption(trade,"free"))
+        else:
+            msg=free_event_text(coin,tf,side,e,R,trade)
+            if msg: await notify_free(bot,msg)
 
 # One process-wide, symbol-level publication reservation. Prevents LONG/SHORT races
 # when the autoposter, TrendSpider worker, or an admin command try to publish together.
@@ -3989,11 +4014,14 @@ async def free_mirror_loop(app):
                     lv["tps"]=[dict(x) for x in (trade_copy.get("tps") or lv.get("tps") or [])[:4]]
                     payload["lv"]=lv; payload["free_mirror"]=True
                     payload["tier"]="free"
-                    sent=await publish(app.bot,payload,vip=False,free=True,admin_copy=False)
+                    mirror_ids={}
+                    sent=await publish(app.bot,payload,vip=False,free=True,admin_copy=False,ids=mirror_ids)
                     if _sent_ok(sent,"FREE_"):
                         with store.lock:
                             for p0 in store.data["signals"]:
-                                if p0.get("id")==trade_id: p0["free_mirror_published"]=True
+                                if p0.get("id")==trade_id:
+                                    p0["free_mirror_published"]=True
+                                    if mirror_ids.get("free_msg_id"): p0["free_msg_id"]=mirror_ids["free_msg_id"]
                             store.save("signals")
                         day_counter_inc("free")
                         state="sent"
@@ -4027,12 +4055,17 @@ async def dispatch_signal(bot,res,admin_copy=True):
         if tier in ("vip","both"):
             # Track the trade as VIP; FREE receives its own delayed mirror, not an immediate duplicate.
             res["tier"]="vip"
-            sent=await publish(bot,res,vip=True,free=False,admin_copy=admin_copy)
+            ids={}
+            sent=await publish(bot,res,vip=True,free=False,admin_copy=admin_copy,ids=ids)
             vip_ok=_sent_ok(sent,"VIP_")
             if not vip_ok: return tier,sent,False,res
             if tier in ("vip","both"): day_counter_inc("vip")
             if tier=="both": day_counter_inc("vip_b")
             tracked=_mark_posted(res)
+            if ids.get("vip_msg_id"):
+                with store.lock:
+                    tracked["vip_msg_id"]=ids["vip_msg_id"]
+                    store.save("signals")
             _queue_free_mirror(res,tracked)
             try: await asyncio.to_thread(store.flush)
             except Exception as _ex: log.debug("counter flush: %s",_ex)
