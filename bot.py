@@ -88,7 +88,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.7 · Minimal white signal cards + VIP/Free channel publishing · 2026-12-10"
+BOT_VERSION = "Ryma Crypto RC8.7.2 · Live entry refresh + target tracking + opposite-side lock · 2026-12-11"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -215,10 +215,10 @@ TRIAL_DAYS = 7
 VIP_FORCE_DAY = 12 
 FEE, SLIP = 0.0008, 0.0005
 TF_MS = {"15m":900_000,"30m":1_800_000,"1h":3_600_000,"4h":14_400_000,"1d":86_400_000}
-CANDLE_TTL, PRICE_TTL = 180, 45
+CANDLE_TTL, PRICE_TTL = 180, 10  # live trade events need a fresh quote on each tracker pass
 MIN_BARS = 215; CHART_BARS = 90; SCAN_WORKERS = 4; MAX_OPEN = 100
 VIP_POSTS_PER_CYCLE=3; FREE_POSTS_PER_CYCLE=5; FREE_MAX_PER_DAY=15; VIP_MAX_PER_DAY=10  # fixed in code: no Railway Variables required
-CYCLE_AUTOPOST=900; CYCLE_SHORT_FREE=14400; CYCLE_MARKET_SUMMARY=16200
+CYCLE_AUTOPOST=300; CYCLE_SHORT_FREE=14400; CYCLE_MARKET_SUMMARY=16200  # scan for fresh entries every 5 minutes
 CYCLE_PREDICT=1800; CYCLE_ALPHA_SUMMARY=14400; CYCLE_BOTTOMS_AUTO=21600   # tightened from 4h to 30min per owner request: catch forming setups sooner, closer to real-time
 CYCLE_GOLDEN=18000; CYCLE_PROMO=604800; CROSS_CHECK_INTERVAL=3600
 SMART_PROFIT_DAYS=99; SMART_MAX_AGE_DAYS=99; SMART_FORCE_DAYS=99   # live-only early exits OFF (RC8 fix: the old value 3 closed trades after 72h with a stale R); only the 96h time stop applies
@@ -229,7 +229,7 @@ ALLOW_TREND_MODE=False  # keep unlimited multi-week trend mode OFF; daily trend 
 MIN_SIGNAL_VOL_USDT=50_000.0  # minimum 24h USDT-M Futures quote volume requested by owner
 ALLOW_DEGRADED_SOURCE=True  # allow verified linear-Futures fallback venues; spot candles remain blocked
 DRIFT_AGAINST_ATR=0.8; DRIFT_CHASE_ATR=1.1                        # price vs signal-bar close, in 4H ATR: moved against us / already ran in our direction (relaxed: fewer valid signals were being cancelled by small drift)
-SIGNAL_MAX_AGE_MIN=210  # allow a valid 4H setup to be published during most of the next 4H candle; drift/entry checks still apply
+SIGNAL_MAX_AGE_MIN=12  # publish only shortly after the 4H signal bar closes; stale entries are rejected
 
 # ===== Ryma v10: single source of truth (live signals, radars, tracking and /bt all read THESE numbers) =====
 V10_RR=(1.0,1.7,2.6,3.8); V10_FRACS=(0.35,0.30,0.20,0.15)      # targets in R and the share closed at each
@@ -2593,6 +2593,63 @@ def _trade_expiry_ms(p, now_ms=None):
         store.save("signals")
     return expiry
 
+def _dyn_live_tick(p, price, atr=None):
+    """Live-only SYS dynamic trade tick. One target maximum per poll so crossed targets
+    are never emitted together from a single 4H candle. Backtest trade_step is unchanged.
+    Price is the latest Futures quote; target time is therefore the first poll that observes it.
+    """
+    ev=[]
+    if p.get("state") not in ("pending", "open") or price is None or float(price) <= 0:
+        return ev
+    price=float(price); side=int(p["side"]); fill=float(p["fill"]); risk=float(p["risk"])
+    if risk <= 0: return ev
+    p["last_mark"]=price
+    p["mfe"]=max(float(p.get("mfe",0.0)), side*(price-fill)/risk)
+    p["mae"]=max(float(p.get("mae",0.0)), side*(fill-price)/risk)
+    # Stop has priority over a target when both conditions could have occurred between polls.
+    stop_hit=(side==1 and price<=float(p["sl"])) or (side==-1 and price>=float(p["sl"]))
+    if stop_hit:
+        kind="TRAIL" if p.get("trail_on") else ("BE" if p.get("be") else "SL")
+        close_at(p, price, kind, ev)
+        return ev
+
+    p["ext"]=max(float(p.get("ext",fill)),price) if side==1 else min(float(p.get("ext",fill)),price)
+    tps=p.get("tps") or []
+    # Strictly process only the first outstanding target on this polling pass.
+    next_tp=next(((j,tp) for j,tp in enumerate(tps,1) if not tp.get("hit")),None)
+    if next_tp:
+        j,tp=next_tp; target=float(tp["px"])
+        reached=(price>=target) if side==1 else (price<=target)
+        if reached:
+            tp["hit"]=True
+            frac=float(tp.get("frac",0.0))
+            p["realized"]+=frac*side*(target-fill)/risk
+            p["exit_w"]=float(p.get("exit_w",0.0))+frac*target
+            p["remaining"]=max(0.0,float(p.get("remaining",1.0))-frac)
+            ev.append(dict(kind="TP",j=j,px=target,pct=tp.get("pct",0.0)))
+            if p["remaining"]<=1e-9:
+                _finish(p,ev,"TP")
+                return ev
+            if j==1 and not p.get("be"):
+                p["sl"]=_tighten(side,float(p["sl"]),fill+side*DYN_BE_R*risk)
+                p["be"]=True
+                ev.append(dict(kind="BE_MOVED",px=p["sl"]))
+                if (side==1 and price<=p["sl"]) or (side==-1 and price>=p["sl"]):
+                    close_at(p,price,"BE",ev)
+                    return ev
+
+    # After TP2, keep ratcheting the trailing stop using the latest closed 4H ATR.
+    if len(tps)>1 and tps[1].get("hit") and p.get("trail_atr") and atr and float(atr)>0:
+        new=float(p["ext"])-side*float(p["trail_atr"])*float(atr)
+        if (side==1 and new>float(p["sl"])) or (side==-1 and new<float(p["sl"])):
+            p["sl"]=new; p["trail_on"]=True
+    # Keep elapsed 4H-bar count meaningful while live management is quote-driven.
+    tf_ms=TF_MS.get(p.get("tf",SYS_TF),TF_MS[SYS_TF])
+    created=int(p.get("created") or p.get("opened") or int(time.time()*1000))
+    p["bars"]=max(int(p.get("bars",0)),max(0,int((time.time()*1000-created)//tf_ms)))
+    return ev
+
+
 def check_signals_sync():
     notes=[]; by={}
     for p in active_signals(include_shadow=True):
@@ -2656,6 +2713,23 @@ def check_signals_sync():
                     if p.get("state") not in ("pending","open"): continue
                     # Re-check the deadline after candle retrieval.
                     if int(time.time()*1000)>=_trade_expiry_ms(p):
+                        continue
+                    # RC8.7 fix: SYS dynamic trades are monitored from live Futures quotes,
+                    # not replayed from 4H OHLC candles. A 4H candle can contain TP1..TP4,
+                    # but OHLC cannot tell us when each level was touched; replaying it
+                    # caused all result messages to be sent in the same tracker minute.
+                    if p.get("mode")=="dyn":
+                        mark,mark_source=live_price(coin,source)
+                        if mark and mark_source:
+                            p["source"]=normalize_futures_source(mark_source)
+                            atr_now=float(d["atr"].iloc[-1]) if len(d) and pd.notna(d["atr"].iloc[-1]) else None
+                            ev=_dyn_live_tick(p,float(mark),atr_now)
+                            for event in ev:
+                                if event["kind"] in ("TP","SL","BE","TRAIL","TIME"):
+                                    notes.append((coin,tf,p["side"],event,p.get("R"),p["id"],copy.deepcopy(p)))
+                            if p.get("state")=="closed":
+                                _archive(p)
+                        store.save("signals")
                         continue
                     rows=d[d["t"]>=p["next_t"]]
                     midmap=None
@@ -4023,10 +4097,67 @@ async def free_mirror_loop(app):
         except Exception: log.exception("free mirror queue")
         await asyncio.sleep(10)
 
+def _refresh_entry_for_publish(res):
+    """Refresh the actual Futures quote immediately before posting; rebuild entry/SL/TP from that quote.
+    Reject stale signals and entries that have already chased too far from the closed signal candle."""
+    if res.get("trendspider_alert"):
+        return True, None
+    try:
+        lv=dict(res.get("lv") or {})
+        sym=str(res.get("sym") or "").upper()
+        side=int(res.get("side") or 0)
+        tf=str(res.get("tf") or SYS_TF)
+        if not sym or side not in (-1,1) or not lv:
+            return False, "بيانات الدخول غير مكتملة"
+        bar_end=int(res.get("bar_t") or 0)+TF_MS.get(tf,TF_MS["4h"])
+        age_min=(time.time()*1000-bar_end)/60000.0
+        if age_min<0 or age_min>SIGNAL_MAX_AGE_MIN:
+            return False, f"الإشارة قديمة ({age_min:.1f} دقيقة بعد إغلاق الشمعة)"
+        source=normalize_futures_source(res.get("source","binance_fut"))
+        price,actual_source=live_price(sym,source)
+        if not price or not np.isfinite(price) or price<=0:
+            return False, "تعذر جلب سعر Futures حي قبل النشر"
+        # Never build an entry from a quote on an unrelated market type/venue.
+        if not actual_source or not str(actual_source).endswith(("_fut","_usdm","_linear_swap")):
+            return False, "مصدر السعر الحي غير صالح لعقود Futures"
+        frame=res.get("df")
+        signal_close=float(res.get("signal_close") or (frame["close"].iloc[-1] if frame is not None and len(frame) else 0))
+        atr=float(lv.get("atr") or 0)
+        if signal_close<=0 or atr<=0:
+            return False, "بيانات شمعة الإشارة أو ATR غير متاحة"
+        drift=(float(price)-signal_close)*side/atr
+        if not (-DRIFT_AGAINST_ATR<=drift<=DRIFT_CHASE_ATR):
+            return False, f"إلغاء الدخول: السعر تحرك {abs(drift):.2f}×ATR {'عكس' if drift<0 else 'مع'} اتجاه الصفقة؛ الدخول لم يعد مناسباً"
+        prm=sys_params()
+        atr1=lv.get("atr_1h")
+        ctx=None
+        if prm.get("mode")=="dyn":
+            raw=(res.get("ai_context") or {}).get("_df_4h")
+            if raw is not None and len(raw):
+                try: ctx=sys_dyn_context(sys_add_ind(raw),-1)
+                except Exception as ex: log.debug("entry refresh context %s: %s",sym,ex)
+        new_lv=sys_levels(float(price),side,atr,prm,atr_1h=atr1,ctx=ctx)
+        if new_lv.get("mode")=="dyn" and float(new_lv.get("stop_pct",0))>DYN_MAX_STOP_PCT:
+            return False, "إلغاء الدخول: الوقف المطلوب أصبح واسعاً بعد تحديث السعر"
+        res["lv"]=new_lv
+        res["price"]=float(price)
+        res["source"]=actual_source
+        res["entry_ok"]=True
+        res["entry_drift_atr"]=round(float(drift),2)
+        res["entry_refreshed_at"]=int(time.time()*1000)
+        return True, None
+    except Exception as ex:
+        log.exception("entry refresh failed %s",res.get("sym"))
+        return False, f"تعذر تحديث الدخول قبل النشر: {str(ex)[:100]}"
+
 async def dispatch_signal(bot,res,admin_copy=True):
     """VIP publishes first; matching FREE copy is durably queued for 15 minutes later."""
     res=dict(res)
     tier=route_tier(res)
+    fresh,refresh_reason=_refresh_entry_for_publish(res)
+    if not fresh:
+        log.info("signal withheld before publish %s: %s",res.get("sym"),refresh_reason)
+        return tier,[],False,res
     reserved,reason=_reserve_symbol_publication(res)
     if not reserved:
         log.warning("signal publish blocked %s %s: %s",res.get("sym"),"LONG" if int(res.get("side",1))>0 else "SHORT",reason)
@@ -4133,7 +4264,16 @@ def _post_block_reason(r,active=None):
     if in_cooldown(r["sym"]): return "العملة في فترة تهدئة"
     act=active if active is not None else active_signals()
     if len(act)>=MAX_OPEN: return f"بلغ حد الإشارات المفتوحة {MAX_OPEN}"
-    if any(p.get("coin")==r["sym"] for p in act): return "توجد إشارة مفتوحة بالفعل لنفس العملة"
+    sym=str(r.get("sym","")).upper()
+    # Include shadow/watch records too: they must not permit the opposite side to publish
+    # on the same coin while a previous signal is still being tracked.
+    with store.lock:
+        same_coin_open=any(
+            str(p.get("coin","")).upper()==sym and p.get("state","open") in ("pending","open")
+            for p in store.data.get("signals",[])
+        )
+    if same_coin_open or any(str(p.get("coin","")).upper()==sym for p in act):
+        return "توجد إشارة سابقة مفتوحة لنفس العملة (يُمنع LONG/SHORT المتعاكس)"
     return None
 
 def _can_post(r):
@@ -4302,7 +4442,7 @@ async def autopost_loop(app):
     while True:
         try:
             now=time.time()
-            nxt=(int(now//CYCLE_AUTOPOST)+1)*CYCLE_AUTOPOST+60
+            nxt=(int(now//CYCLE_AUTOPOST)+1)*CYCLE_AUTOPOST
             await asyncio.sleep(max(5,nxt-now))
             if RYMA_AUTOPOST: await run_autopost(app.bot)
         except asyncio.CancelledError: raise
@@ -4401,7 +4541,7 @@ async def tracker_loop(app):
                 except Exception: log.exception("announce event")
         except asyncio.CancelledError: raise
         except Exception: log.exception("tracker")
-        await asyncio.sleep(60)
+        await asyncio.sleep(15)
 
 async def short_free_loop(app):
     await asyncio.sleep(300)
@@ -4624,8 +4764,9 @@ async def weekly_report_loop(app):
 
 def recently_posted(sym, hours=3):
     cut = now_s() - hours*3600
+    wanted=str(sym).upper()+":"
     with store.lock:
-        return any(k.startswith(f"{sym}:") and v > cut for k, v in store.data["posted"].items())
+        return any(str(k).upper().startswith(wanted) and v > cut for k, v in store.data["posted"].items())
 
 
 def predictive_scan(symbols):
