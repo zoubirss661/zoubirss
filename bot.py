@@ -88,7 +88,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.7.2 · Live entry refresh + target tracking + opposite-side lock · 2026-12-11"
+BOT_VERSION = "Ryma Crypto RC8.8 · Final: merged futures universe, live card edits, RR gate, daily targets · 2026-12-11"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -217,7 +217,7 @@ FEE, SLIP = 0.0008, 0.0005
 TF_MS = {"15m":900_000,"30m":1_800_000,"1h":3_600_000,"4h":14_400_000,"1d":86_400_000}
 CANDLE_TTL, PRICE_TTL = 180, 10  # live trade events need a fresh quote on each tracker pass
 MIN_BARS = 215; CHART_BARS = 90; SCAN_WORKERS = 4; MAX_OPEN = 100
-VIP_POSTS_PER_CYCLE=3; FREE_POSTS_PER_CYCLE=5; FREE_MAX_PER_DAY=15; VIP_MAX_PER_DAY=10  # fixed in code: no Railway Variables required
+VIP_POSTS_PER_CYCLE=3; FREE_POSTS_PER_CYCLE=5; FREE_MAX_PER_DAY=16; VIP_MAX_PER_DAY=12  # owner targets: FREE 10-16 / VIP 7-12 per day (caps; minimums are reached only by real setups)
 CYCLE_AUTOPOST=300; CYCLE_SHORT_FREE=14400; CYCLE_MARKET_SUMMARY=16200  # scan for fresh entries every 5 minutes
 CYCLE_PREDICT=1800; CYCLE_ALPHA_SUMMARY=14400; CYCLE_BOTTOMS_AUTO=21600   # tightened from 4h to 30min per owner request: catch forming setups sooner, closer to real-time
 CYCLE_GOLDEN=18000; CYCLE_PROMO=604800; CROSS_CHECK_INTERVAL=3600
@@ -227,7 +227,7 @@ BE_OFFSET_R=0.05; TRAIL_ATR=2.0; MAX_HOLD_HOURS=96; MAX_HOLD=24   # hard cap: 96
 HARD_MAX_HOLD_HOURS=96      # no trade may live longer than this (enforced in _sys_clean, new_trade and the tracker)
 ALLOW_TREND_MODE=False  # keep unlimited multi-week trend mode OFF; daily trend is used for ranking while trade alerts remain capped at 96h
 MIN_SIGNAL_VOL_USDT=50_000.0  # minimum 24h USDT-M Futures quote volume requested by owner
-ALLOW_DEGRADED_SOURCE=True  # allow verified linear-Futures fallback venues; spot candles remain blocked
+ALLOW_DEGRADED_SOURCE=os.getenv("ALLOW_DEGRADED_SOURCE","1").strip().lower() in ("1","true","yes")  # owner-approved: linear-Futures fallback venues (OKX/Bybit/...) are used when Binance is blocked; spot candles are never used for signals
 DRIFT_AGAINST_ATR=0.8; DRIFT_CHASE_ATR=1.1                        # price vs signal-bar close, in 4H ATR: moved against us / already ran in our direction (relaxed: fewer valid signals were being cancelled by small drift)
 SIGNAL_MAX_AGE_MIN=12  # publish only shortly after the 4H signal bar closes; stale entries are rejected
 
@@ -283,7 +283,7 @@ SCALP_BE_R=0.05
 FUNDING_8H=0.0001                                                # funding estimate charged per 8h held (live + /bt)
 ALLOW_C_POSTS=True  # publish grade-C forming/watch alerts with an explicit higher-risk disclaimer
 FREE_TP_COUNT=2; VIP_TP_COUNT=4                                  # FREE gets 2 targets; VIP gets all 4
-VIP_B_PER_DAY=_int("VIP_B_PER_DAY",0); VIP_B_MIN_SCORE=_int("VIP_B_MIN_SCORE",7)   # best B setups are ALSO sent to VIP (4 targets)
+VIP_B_PER_DAY=_int("VIP_B_PER_DAY",4); VIP_B_MIN_SCORE=_int("VIP_B_MIN_SCORE",7)   # best B setups are ALSO sent to VIP (4 targets)
 VIP_RESULTS_IN_FREE=_e("VIP_RESULTS_IN_FREE","1")=="1"         # mirror VIP results (wins AND losses) into FREE as teasers
 VIP_CHART_MODE=_e("VIP_CHART_MODE","pattern").lower()           # pattern = chart only for A trades / when a pattern is detected
 RYMA_AUTOPOST=_e("RYMA_AUTOPOST","0" if TRENDSPIDER_ENABLED else "1")=="1"   # own scanner: off when TrendSpider is the trigger
@@ -607,6 +607,31 @@ def binance_futures_ticker(sym):
     except Exception as _ex: log.debug('ignored: %s', _ex)
     return None
 
+_ALL_FUT_CACHE=[0.0,[]]
+def all_futures_ticker_rows():
+    """Merged USDT-linear Futures 24h tickers from Binance AND every fallback venue.
+    One row per base coin (highest quote volume wins). Binance is blocked from Railway (HTTP 451), so every
+    universe, scan, mover, volume and spot list must use this instead of Binance alone. Cached 120s."""
+    if time.time()-_ALL_FUT_CACHE[0]<120 and _ALL_FUT_CACHE[1]: return _ALL_FUT_CACHE[1]
+    merged={}
+    def put(row,src):
+        try:
+            base=str(row["symbol"]).upper()
+            vol=float(row.get("volume") or 0); price=float(row.get("price") or 0)
+            if price<=0 or vol<=0 or base in STABLES or base in EXCLUDE_TICKERS: return
+            cur=merged.get(base)
+            if cur is None or vol>cur["volume"]:
+                merged[base]=dict(symbol=base,change=float(row.get("change") or 0),price=price,volume=vol,src=src)
+        except Exception: pass
+    for x in (binance_futures_all_tickers() or []): put(x,"binance_fut")
+    for _label,exchange_id,options in _V10_FUTURE_EXCHANGES:
+        try:
+            for x in _linear_futures_ticker_rows(exchange_id,options): put(x,exchange_id)
+        except Exception as ex: log.debug("all_futures_ticker_rows %s: %s",exchange_id,ex)
+    rows=list(merged.values())
+    if rows: _ALL_FUT_CACHE[0],_ALL_FUT_CACHE[1]=time.time(),rows
+    return rows
+
 def binance_futures_all_tickers():
     try:
         r=requests.get(f"{BINANCE_FAPI_BASE}/fapi/v1/ticker/24hr",timeout=15)
@@ -887,7 +912,7 @@ def _movers_from_ccxt(ex_name,min_change=DAILY_MIN_CHANGE,min_vol=DAILY_MIN_VOLU
 
 def _movers_from_binance_mirror(min_change=DAILY_MIN_CHANGE,min_vol=DAILY_MIN_VOLUME):
     try:
-        rows=binance_futures_all_tickers()
+        rows=all_futures_ticker_rows()
         if not rows: return []
         return [dict(symbol=x["symbol"],change=x["change"],price=x["price"],volume=x["volume"],src="binance_fut")
                 for x in rows if abs(x["change"])>=min_change and x["volume"]>=min_vol
@@ -1451,7 +1476,7 @@ def trend_universe(n=200):
             if qv>=MIN_SIGNAL_VOL_USDT: vol[base]=max(vol.get(base,0.0),qv)
         except Exception: pass
     try:
-        for x in (binance_futures_all_tickers() or []): add(x["symbol"],x["volume"])
+        for x in (all_futures_ticker_rows() or []): add(x["symbol"],x["volume"])
     except Exception as _ex: log.debug("universe Binance Futures: %s",_ex)
     # The ordinary CCXT clients are spot-configured; use the dedicated linear-swap clients here.
     for _label,exchange_id,options in _V10_FUTURE_EXCHANGES:
@@ -1469,7 +1494,7 @@ def top_symbols(n=60,binance_only=False):
     if not binance_only and time.time()-_top_cache[0]<1800 and _top_cache[1]: return _top_cache[1][:n]
     rows=[]
     try:
-        for x in (binance_futures_all_tickers() or []):
+        for x in (all_futures_ticker_rows() or []):
             if float(x.get("volume",0))>=MIN_SIGNAL_VOL_USDT and x["symbol"] not in EXCLUDE_TICKERS and x["symbol"] not in TREND_SKIP and x["symbol"] not in STABLES:
                 rows.append((float(x["volume"]),x["symbol"]))
     except Exception as _ex: log.debug("top_symbols Binance Futures: %s",_ex)
@@ -1490,7 +1515,7 @@ _HOT=[0,["BTC","ETH"]]
 def hot_coins_for(sym):
     if time.time()-_HOT[0]>3600:
         try:
-            rows=binance_futures_all_tickers()
+            rows=all_futures_ticker_rows()
             if rows:
                 pop=sorted([r for r in rows if r["symbol"] in ("BTC","ETH","SOL","BNB","XRP","DOGE","ADA")],
                            key=lambda x:-x["volume"])
@@ -2916,6 +2941,9 @@ def golden_score(sym,debug=False,relaxed=False):
         if not res or not res.get("lv") or not res.get("opportunity") or not _publishable(res): return None
         grade=res.get("grade","C")
         if grade not in ("A+","A") and not (relaxed and grade=="B"): return None
+        if int(res.get("side",1))<0:
+            rv=float(((res.get("factor_scores") or {}).get("rvol_4h")) or 0.0)
+            if rv<SYS_RVOL_MIN: return None   # SHORT needs volume confirmation, same standard as LONG
         rank={"A+":4,"A":3,"B":2,"C":1}.get(grade,0)
         return dict(sym=sym,side=res["side"],score=rank*100+float(res.get("score",0)),
           reasons=list(res.get("reasons",[]))+list(res.get("warnings",[])),price=res["price"],
@@ -2948,7 +2976,7 @@ def _run_golden_scan(syms,max_results,progress_cb,relaxed=False):
 
 def golden_scan(max_results=2,progress_cb=None):
     try:
-        rows=binance_futures_all_tickers()
+        rows=all_futures_ticker_rows()
         if rows:
             rows_sorted=sorted(rows,key=lambda x:-x["volume"])
             syms=[x["symbol"] for x in rows_sorted if x["volume"]>=MIN_SIGNAL_VOL_USDT and x["symbol"] not in EXCLUDE_TICKERS][:150]
@@ -3876,14 +3904,16 @@ def _remember_free_post(message):
             store.save("settings")
     except Exception as ex: log.debug("remember free post: %s",ex)
 
-async def publish(bot,res,vip=True,free=False,admin_copy=False):
-    """VIP keeps its chart card; FREE receives a clean text-only signal."""
+async def publish(bot,res,vip=True,free=False,admin_copy=False,ids=None):
+    """VIP keeps its chart card; FREE receives a clean text-only signal.
+    ids (optional dict) receives the message_id of each posted card so the tracker can EDIT it in place."""
     if res.get("wait"): return []
     sent=[]
     if vip and VIP_CHANNEL_ID:
         try:
-            await bot.send_message(VIP_CHANNEL_ID,caption_vip_ar(res)[:4000],
+            vmsg=await bot.send_message(VIP_CHANNEL_ID,caption_vip_ar(res)[:4000],
                 parse_mode=ParseMode.HTML,protect_content=PROTECT,link_preview_options=NO_PREVIEW)
+            if ids is not None: ids["vip_msg_id"]=int(vmsg.message_id)
             sent.append("VIP_SIGNAL")
         except Exception as e: log.warning("vip signal: %s",e)
     if free and CHANNEL_ID:
@@ -3892,6 +3922,7 @@ async def publish(bot,res,vip=True,free=False,admin_copy=False):
             msg=await bot.send_message(CHANNEL_ID,caption_vip_ar(res)[:4000],
                 parse_mode=ParseMode.HTML,protect_content=PROTECT,link_preview_options=NO_PREVIEW)
             _remember_free_post(msg)
+            if ids is not None: ids["free_msg_id"]=int(msg.message_id)
             sent.append("FREE_SIGNAL")
         except Exception as e: log.warning("free signal: %s",e)
     if admin_copy and ADMIN_ID:
@@ -3986,8 +4017,34 @@ async def _send_photo_safe(bot,chat,data):
     try: await bot.send_photo(chat,io.BytesIO(data),protect_content=PROTECT)
     except Exception as ex: log.warning("result photo %s: %s",chat,str(ex)[:80])
 
+def live_card_view(trade):
+    """Rebuild the card from the stored trade so hit targets carry ✅ and a closed trade shows its outcome."""
+    lv={"entry":trade.get("fill") or trade.get("entry"),"sl":trade.get("sl"),
+        "tps":[dict(t) for t in (trade.get("tps") or [])]}
+    return {"sym":trade.get("coin","?"),"side":int(trade.get("side",1)),"lv":lv,"free_mirror":False}
+
+def live_card_caption(trade,tier="vip"):
+    view=live_card_view(trade)
+    text=_signal_caption(view,tier)
+    res=str(trade.get("result") or "") if trade.get("state") not in ("open","pending") else ""
+    if res:
+        outcome={"SL":"🛑 أُغلقت عند وقف الخسارة","BE":"🔒 أُغلقت عند التعادل","TRAIL":"🔁 أُغلقت بالوقف المتحرك","TIME":"⏱ أُغلقت بانتهاء المدة"}.get(res,"✅ أُغلقت")
+        if res=="TP": outcome="✅ اكتملت الأهداف"
+        text=text.replace(RISK_WARNING_AR,f"<b>{outcome}</b>\n\n"+RISK_WARNING_AR)
+    return text
+
+async def _edit_signal_card(bot,chat_id,msg_id,text):
+    try:
+        await bot.edit_message_text(text,chat_id=chat_id,message_id=int(msg_id),parse_mode=ParseMode.HTML,
+            protect_content=PROTECT,link_preview_options=NO_PREVIEW)
+        return True
+    except Exception as ex:
+        if "not modified" not in str(ex).lower(): log.warning("card edit %s: %s",msg_id,str(ex)[:100])
+        return False
+
 async def _announce_event(bot,coin,tf,side,e,R,trade):
-    """Publish one incremental, truthful update for each newly reached target/stop."""
+    """Target/stop updates EDIT the existing card in place (no repeated messages).
+    Trades without stored message ids (older trades) fall back to the previous text update."""
     tier=trade.get("tier","both"); k=e["kind"]; j=int(e.get("j") or 0)
     if k=="TP":
         hits=[i for i,tp in enumerate(trade.get("tps") or [],1) if tp.get("hit")]
@@ -3995,17 +4052,22 @@ async def _announce_event(bot,coin,tf,side,e,R,trade):
     if k not in ("TP","SL"): return
     to_vip=tier in ("vip","both")
     to_free=(tier=="free") or bool(trade.get("free_mirror_published"))
-    free_event=to_free
     if to_vip and VIP_CHANNEL_ID:
-        msg=event_text(coin,tf,side,e,R,"vip",trade=trade)
-        if msg:
-            try: await bot.send_message(VIP_CHANNEL_ID,msg,parse_mode=ParseMode.HTML,protect_content=PROTECT,link_preview_options=NO_PREVIEW)
-            except Exception as ex: log.warning("VIP trade update: %s",str(ex)[:100])
-    if free_event and CHANNEL_ID:
-        msg=free_event_text(coin,tf,side,e,R,trade)
-        if msg:
-            try: await bot.send_message(CHANNEL_ID,msg,parse_mode=ParseMode.HTML,protect_content=PROTECT,link_preview_options=NO_PREVIEW)
-            except Exception as ex: log.warning("FREE trade update: %s",str(ex)[:100])
+        if trade.get("vip_msg_id"):
+            await _edit_signal_card(bot,VIP_CHANNEL_ID,trade["vip_msg_id"],live_card_caption(trade,"vip"))
+        else:
+            msg=event_text(coin,tf,side,e,R,"vip",trade=trade)
+            if msg:
+                try: await bot.send_message(VIP_CHANNEL_ID,msg,parse_mode=ParseMode.HTML,protect_content=PROTECT,link_preview_options=NO_PREVIEW)
+                except Exception as ex: log.warning("VIP trade update: %s",str(ex)[:100])
+    if to_free and CHANNEL_ID:
+        if trade.get("free_msg_id"):
+            await _edit_signal_card(bot,CHANNEL_ID,trade["free_msg_id"],live_card_caption(trade,"free"))
+        else:
+            msg=free_event_text(coin,tf,side,e,R,trade)
+            if msg:
+                try: await bot.send_message(CHANNEL_ID,msg,parse_mode=ParseMode.HTML,protect_content=PROTECT,link_preview_options=NO_PREVIEW)
+                except Exception as ex: log.warning("FREE trade update: %s",str(ex)[:100])
 
 # One process-wide, symbol-level publication reservation. Prevents LONG/SHORT races
 # when the autoposter, TrendSpider worker, or an admin command try to publish together.
@@ -4071,11 +4133,14 @@ async def free_mirror_loop(app):
                     lv["tps"]=[dict(x) for x in (trade_copy.get("tps") or lv.get("tps") or [])[:VIP_TP_COUNT]]
                     payload["lv"]=lv; payload["free_mirror"]=True
                     payload["tier"]="free"
-                    sent=await publish(app.bot,payload,vip=False,free=True,admin_copy=False)
+                    mirror_ids={}
+                    sent=await publish(app.bot,payload,vip=False,free=True,admin_copy=False,ids=mirror_ids)
                     if _sent_ok(sent,"FREE_"):
                         with store.lock:
                             for p0 in store.data["signals"]:
-                                if p0.get("id")==trade_id: p0["free_mirror_published"]=True
+                                if p0.get("id")==trade_id:
+                                    p0["free_mirror_published"]=True
+                                    if mirror_ids.get("free_msg_id"): p0["free_msg_id"]=mirror_ids["free_msg_id"]
                             store.save("signals")
                         day_counter_inc("free")
                         state="sent"
@@ -4166,12 +4231,18 @@ async def dispatch_signal(bot,res,admin_copy=True):
         if tier in ("vip","both"):
             # Track the trade as VIP; FREE receives its own delayed mirror, not an immediate duplicate.
             res["tier"]="vip"
-            sent=await publish(bot,res,vip=True,free=False,admin_copy=admin_copy)
+            ids={}
+            sent=await publish(bot,res,vip=True,free=False,admin_copy=admin_copy,ids=ids)
             vip_ok=_sent_ok(sent,"VIP_")
             if not vip_ok: return tier,sent,False,res
             if tier in ("vip","both"): day_counter_inc("vip")
             if tier=="both": day_counter_inc("vip_b")
             tracked=_mark_posted(res)
+            if ids.get("vip_msg_id"):
+                with store.lock:
+                    for p0 in store.data["signals"]:
+                        if p0.get("id")==tracked.get("id"): p0["vip_msg_id"]=ids["vip_msg_id"]
+                    store.save("signals")
             _queue_free_mirror(res,tracked)
             try: await asyncio.to_thread(store.flush)
             except Exception as _ex: log.debug("counter flush: %s",_ex)
@@ -4319,7 +4390,7 @@ def vol24_usdt(sym):
     """24h USDT-M linear Futures quote volume: Binance, then OKX, then the configured Futures fallback venues."""
     base=str(sym).upper().split("/")[0]
     if time.time()-_VOL_CACHE["t"]>600 or not _VOL_CACHE["m"]:
-        rows=binance_futures_all_tickers()
+        rows=all_futures_ticker_rows()
         if rows: _VOL_CACHE.update(t=time.time(),m={x["symbol"].upper():float(x["volume"]) for x in rows})
     v=_VOL_CACHE["m"].get(base)
     if v is None:
@@ -4357,6 +4428,15 @@ def _publish_block_reason(r):
     """Return the exact hard publication-gate blocker; None means pass."""
     if r.get("degraded") and not ALLOW_DEGRADED_SOURCE: return "مصدر Futures احتياطي غير مسموح"
     if r.get("entry_ok") is False: return "الدخول غير صالح/تجاوز حد الانحراف"
+    try:
+        lv=r["lv"]; entry=float(lv["entry"]); sl=float(lv["sl"]); risk=abs(entry-sl)
+        tps=[float(x["px"]) for x in (lv.get("tps") or [])]
+        if risk>0 and tps:
+            sign=1 if int(r.get("side",1))>0 else -1
+            r1=(tps[0]-entry)*sign/risk; rn=(tps[-1]-entry)*sign/risk
+            if r1<1.0: return "نسبة المخاطرة للعائد للهدف الأول أقل من 1:1"
+            if rn<2.0: return "نسبة المخاطرة للعائد للهدف الأخير أقل من 1:2"
+    except Exception: return "تعذّر حساب نسبة المخاطرة للعائد"
     v=vol24_usdt(r["sym"])
     if v is None: return "حجم Futures خلال 24h غير متاح"
     if v<MIN_SIGNAL_VOL_USDT: return f"حجم Futures أقل من ${MIN_SIGNAL_VOL_USDT:,.0f}"
@@ -7596,39 +7676,61 @@ _radar_seen = {}
 
 
 
+def _spot_universe_rows():
+    """Spot watch-list universe = merged Futures tickers across Binance and every fallback venue."""
+    return all_futures_ticker_rows() or []
+
 def spot_opportunities(limit=12):
-    """Spot watch-list built from the SAME SYS long system: LONG side with the 4H close above EMA200 (trend filter of L_vol_break)."""
+    """Spot watch-list with two honest, separately labelled kinds:
+    - 'trend': SYS LONG setup with 4H close above EMA200 (same filter as L_vol_break) — needs the real signal.
+    - 'crash': heavy drawdown (30d <= -30%), RSI <= 40 and near the 60d low — a bottoming WATCH, not a buy call.
+    Neither kind is posted automatically; both are read-only watch items."""
     out=[]
-    try: rows=binance_futures_all_tickers() or []
-    except Exception: rows=[]
+    rows=_spot_universe_rows()
     candidates=[]
     for x in rows:
         try:
-            sym=x["symbol"]; price=float(x["price"]); vol=float(x["volume"])
+            sym=str(x["symbol"]).upper(); price=float(x["price"]); vol=float(x["volume"])
             if sym in STABLES or sym in EXCLUDE_TICKERS or sym in DAILY_EXCLUDE or price<=0 or vol<MIN_SIGNAL_VOL_USDT: continue
-            candidates.append((vol,sym,float(x.get("change",0))))
+            candidates.append((vol,sym,float(x.get("change",0) or 0)))
         except Exception: continue
     candidates.sort(reverse=True)
-    for _,sym,ch24 in candidates[:max(30,limit*4)]:
+    seen=set()
+    for _,sym,ch24 in candidates[:max(60,limit*6)]:
         try:
+            daily=add_indicators(get_candles(sym,"1d",100,ttl=600,min_bars=40),100)
+            close=daily["close"]; price=float(close.iloc[-1])
+            if len(close)<30 or price<=0: continue
+            rsi=round(float(daily["rsi"].iloc[-1]),1) if pd.notna(daily["rsi"].iloc[-1]) else 50.0
+            low60=float(daily["low"].tail(60).min())
+            ch30=round((price/float(close.iloc[-30])-1)*100,1)
+            ch7=round((price/float(close.iloc[-7])-1)*100,1)
+            dist_low=round((price/low60-1)*100,1) if low60>0 else 0.0
+            base=dict(sym=sym,price=price,ch24=round(ch24,1),ch7=ch7,ch30=ch30,rsi=rsi,dist_low=dist_low,
+                      side=1,horizon="1–2 شهر",low60=low60,reasons=[])
+            stopped=price>float(daily["low"].iloc[-4:-1].min())
+            if ch30<=-30 and rsi<=40 and dist_low<=35 and stopped and sym not in seen:
+                seen.add(sym)
+                out.append(dict(base,kind="crash",score=round(-ch30,1),grade="C",
+                  note="هبوط حاد وRSI منخفض قرب القاع — مراقبة ارتداد فقط، ليس إشارة شراء",
+                  reasons=[f"هبوط 30ي {ch30:+.0f}%",f"RSI {rsi}"],
+                  plan=dict(buy1=price,buy2=max(price*0.9,low60),buy3=low60*0.98,invalid=low60*0.95,tp1=price*1.15,tp2=price*1.3,atr=None)))
+                continue
             r=get_analysis(sym)
             f=(r or {}).get("factor_scores") or {}
             lc=((r or {}).get("sys_conds") or {}).get(1) or []
             if not r or r["side"]!=1 or not lc or not lc[0][1] or int(f.get("conds_met",0))<2: continue
-            daily=add_indicators(get_candles(sym,"1d",100,ttl=600,min_bars=40),100)
-            close=daily["close"]; price=float(r["price"]); lv=r["lv"]
-            low60=float(daily["low"].tail(60).min())
-            out.append(dict(sym=sym,price=price,ch24=round(ch24,1),
-              ch7=round((price/float(close.iloc[-7])-1)*100,1),ch30=round((price/float(close.iloc[-30])-1)*100,1) if len(close)>=30 else 0.0,
-              rsi=round(float(daily["rsi"].iloc[-1]),1) if pd.notna(daily["rsi"].iloc[-1]) else 50.0,
-              score=r["score"],side=1,horizon="1–2 شهر",grade=r["grade"],
+            lv=r["lv"]
+            if sym in seen: continue
+            seen.add(sym)
+            out.append(dict(base,price=float(r["price"]),kind="trend",score=r["score"],grade=r["grade"],
               note="قراءة نظام LONG (4H فوق EMA200) — للمراقبة فقط، لا تنفيذ تلقائي",
-              reasons=list(r.get("reasons",[])),low60=low60,dist_low=round((price/low60-1)*100,1) if low60>0 else 0,
-              plan=dict(buy1=price,buy2=max(price-1.2*lv["atr"],low60),buy3=max(price-2.2*lv["atr"],low60*0.98),
+              reasons=list(r.get("reasons",[])),
+              plan=dict(buy1=float(r["price"]),buy2=max(float(r["price"])-1.2*lv["atr"],low60),buy3=max(float(r["price"])-2.2*lv["atr"],low60*0.98),
                 invalid=lv["sl"],tp1=lv["tps"][2]["px"],tp2=lv["tps"][3]["px"],atr=lv["atr"])))
             if len(out)>=limit*2: break
         except Exception as ex: log.debug("spot radar %s: %s",sym,ex)
-    out.sort(key=lambda x:({"A":3,"B":2,"C":1}.get(x["grade"],0),x["score"]),reverse=True)
+    out.sort(key=lambda x:(1 if x.get("kind")=="trend" else 0,{"A":3,"B":2,"C":1}.get(x["grade"],0),x["score"]),reverse=True)
     return out[:limit]
 
 def build_spot_text(rows, lang="ar"):
