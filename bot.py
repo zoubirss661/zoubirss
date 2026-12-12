@@ -229,7 +229,7 @@ ALLOW_TREND_MODE=False  # keep unlimited multi-week trend mode OFF; daily trend 
 MIN_SIGNAL_VOL_USDT=50_000.0  # minimum 24h USDT-M Futures quote volume requested by owner
 ALLOW_DEGRADED_SOURCE=os.getenv("ALLOW_DEGRADED_SOURCE","1").strip().lower() in ("1","true","yes")  # owner-approved: linear-Futures fallback venues (OKX/Bybit/...) are used when Binance is blocked; spot candles are never used for signals
 DRIFT_AGAINST_ATR=0.8; DRIFT_CHASE_ATR=1.1                        # price vs signal-bar close, in 4H ATR: moved against us / already ran in our direction (relaxed: fewer valid signals were being cancelled by small drift)
-SIGNAL_MAX_AGE_MIN=12  # publish only shortly after the 4H signal bar closes; stale entries are rejected
+SIGNAL_MAX_AGE_MIN=30  # publish only shortly after the 4H signal bar closes; stale entries are rejected
 
 # ===== Ryma v10: single source of truth (live signals, radars, tracking and /bt all read THESE numbers) =====
 V10_RR=(1.0,1.7,2.6,3.8); V10_FRACS=(0.35,0.30,0.20,0.15)      # targets in R and the share closed at each
