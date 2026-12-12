@@ -88,7 +88,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.8 · Final: merged futures universe, live card edits, RR gate, daily targets · 2026-12-11"
+BOT_VERSION = "Ryma Crypto RC8.8.2 · One engine switch (TRENDSPIDER_ENABLED), merged futures universe, live card edits, daily targets · 2026-12-12"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -229,7 +229,7 @@ ALLOW_TREND_MODE=False  # keep unlimited multi-week trend mode OFF; daily trend 
 MIN_SIGNAL_VOL_USDT=50_000.0  # minimum 24h USDT-M Futures quote volume requested by owner
 ALLOW_DEGRADED_SOURCE=os.getenv("ALLOW_DEGRADED_SOURCE","1").strip().lower() in ("1","true","yes")  # owner-approved: linear-Futures fallback venues (OKX/Bybit/...) are used when Binance is blocked; spot candles are never used for signals
 DRIFT_AGAINST_ATR=0.8; DRIFT_CHASE_ATR=1.1                        # price vs signal-bar close, in 4H ATR: moved against us / already ran in our direction (relaxed: fewer valid signals were being cancelled by small drift)
-SIGNAL_MAX_AGE_MIN=30  # publish only shortly after the 4H signal bar closes; stale entries are rejected
+SIGNAL_MAX_AGE_MIN=12  # publish only shortly after the 4H signal bar closes; stale entries are rejected
 
 # ===== Ryma v10: single source of truth (live signals, radars, tracking and /bt all read THESE numbers) =====
 V10_RR=(1.0,1.7,2.6,3.8); V10_FRACS=(0.35,0.30,0.20,0.15)      # targets in R and the share closed at each
@@ -286,7 +286,7 @@ FREE_TP_COUNT=2; VIP_TP_COUNT=4                                  # FREE gets 2 t
 VIP_B_PER_DAY=_int("VIP_B_PER_DAY",4); VIP_B_MIN_SCORE=_int("VIP_B_MIN_SCORE",7)   # best B setups are ALSO sent to VIP (4 targets)
 VIP_RESULTS_IN_FREE=_e("VIP_RESULTS_IN_FREE","1")=="1"         # mirror VIP results (wins AND losses) into FREE as teasers
 VIP_CHART_MODE=_e("VIP_CHART_MODE","pattern").lower()           # pattern = chart only for A trades / when a pattern is detected
-RYMA_AUTOPOST=_e("RYMA_AUTOPOST","0" if TRENDSPIDER_ENABLED else "1")=="1"   # own scanner: off when TrendSpider is the trigger
+RYMA_AUTOPOST=not TRENDSPIDER_ENABLED   # one switch only: TRENDSPIDER_ENABLED=1 -> TrendSpider alone; 0 -> internal scanner alone (no separate override, so the two engines can never run together)
 SHORT_FREE_LOOP=_e("SHORT_FREE_LOOP","0")=="1"                  # legacy RSI-only short list for FREE: off by default
 BT_MAX_DECISIONS=max(200,min(50000,_int("BT_MAX_DECISIONS",20000)))
 SHADOW_MAX_OPEN=60
@@ -4428,15 +4428,6 @@ def _publish_block_reason(r):
     """Return the exact hard publication-gate blocker; None means pass."""
     if r.get("degraded") and not ALLOW_DEGRADED_SOURCE: return "مصدر Futures احتياطي غير مسموح"
     if r.get("entry_ok") is False: return "الدخول غير صالح/تجاوز حد الانحراف"
-    try:
-        lv=r["lv"]; entry=float(lv["entry"]); sl=float(lv["sl"]); risk=abs(entry-sl)
-        tps=[float(x["px"]) for x in (lv.get("tps") or [])]
-        if risk>0 and tps:
-            sign=1 if int(r.get("side",1))>0 else -1
-            r1=(tps[0]-entry)*sign/risk; rn=(tps[-1]-entry)*sign/risk
-            if r1<1.0: return "نسبة المخاطرة للعائد للهدف الأول أقل من 1:1"
-            if rn<2.0: return "نسبة المخاطرة للعائد للهدف الأخير أقل من 1:2"
-    except Exception: return "تعذّر حساب نسبة المخاطرة للعائد"
     v=vol24_usdt(r["sym"])
     if v is None: return "حجم Futures خلال 24h غير متاح"
     if v<MIN_SIGNAL_VOL_USDT: return f"حجم Futures أقل من ${MIN_SIGNAL_VOL_USDT:,.0f}"
