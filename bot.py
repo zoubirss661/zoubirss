@@ -88,7 +88,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.8.5 · Signal freshness window 60 min + /source command + Gate/Bybit/Binance fixes · 2026-12-13"
+BOT_VERSION = "Ryma Crypto RC8.9 · Coin watch (BEAT/POWER/LAB/PIPPIN/AKE): hourly news + automatic unlock reminders · 2026-12-13"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -7961,6 +7961,110 @@ async def _trendspider_worker(app):
         finally:
             _trendspider_queue.task_done()
 
+# ---------------- Coin watch: BEAT / POWER / LAB / PIPPIN / AKE (news + automatic token unlocks) ----------------
+# Information only: every message carries a "not a recommendation" line. No price forecasts are generated.
+COIN_WATCH=[c.strip().upper() for c in _e("COIN_WATCH","BEAT,POWER,LAB,PIPPIN,AKE").split(",") if c.strip()]
+TOKENOMIST_API_KEY=_e("TOKENOMIST_API_KEY","")   # free/paid key from tokenomist.ai; without it unlock reminders stay off
+COIN_NEWS_FEEDS=["https://www.coindesk.com/arc/outboundfeeds/rss/","https://cointelegraph.com/rss"]
+COIN_WATCH_PATTERNS={
+    "BEAT":[r"\bBEAT\b"],                       # uppercase only: avoids the English word "beat"
+    "POWER":[r"\bPOWER LAB\b", r"\$POWER\b"],
+    "LAB":[r"\$LAB\b"],
+    "PIPPIN":[r"(?i)\bpippin\b"],
+    "AKE":[r"\bAKE\b", r"(?i)\bakedo\b"],
+}
+
+def _coin_mentions(text):
+    out=[]
+    for sym in COIN_WATCH:
+        for pat in COIN_WATCH_PATTERNS.get(sym,[]):
+            if re.search(pat,text): out.append(sym); break
+    return out
+
+def _fetch_coin_news():
+    import xml.etree.ElementTree as ET
+    items=[]
+    for url in COIN_NEWS_FEEDS:
+        try:
+            r=requests.get(url,timeout=12,headers={"User-Agent":"Mozilla/5.0"})
+            if r.status_code!=200: continue
+            for it in ET.fromstring(r.content).iter("item"):
+                title=(it.findtext("title") or "").strip()
+                link=(it.findtext("link") or "").strip()
+                desc=re.sub(r"<[^>]+>","",it.findtext("description") or "")[:300]
+                if link: items.append((title,link,desc))
+        except Exception as ex: log.debug("coin news %s: %s",url,str(ex)[:120])
+    return items
+
+def _fetch_token_unlocks():
+    """Automatic unlock calendar from Tokenomist (one request per hour covers all tokens; filtered to COIN_WATCH here)."""
+    if not TOKENOMIST_API_KEY: return None
+    today=dt.date.today(); until=today+dt.timedelta(days=60)
+    r=requests.get("https://api.tokenomist.ai/v1/unlock/events/upcoming",
+                   headers={"x-api-key":TOKENOMIST_API_KEY},
+                   params={"minUnlockDate":today.isoformat(),"maxUnlockDate":until.isoformat()},timeout=15)
+    if r.status_code!=200:
+        log.warning("Tokenomist unlocks HTTP %s: %s",r.status_code,r.text[:150]); return None
+    out=[]
+    for it in (r.json().get("data") or []):
+        sym=str(it.get("tokenSymbol","")).upper()
+        if sym not in COIN_WATCH: continue
+        ev=it.get("upcomingEvent") or {}
+        date_s=str(ev.get("unlockDate") or "")[:10]
+        amt=((ev.get("cliffUnlocks") or {}).get("totalCliffAmount"))
+        pct=it.get("releasedPercentage")
+        if date_s: out.append((sym,date_s,amt,pct))
+    return out
+
+async def _post_both_channels(bot,text):
+    for chat in (VIP_CHANNEL_ID,CHANNEL_ID):
+        if not chat: continue
+        try: await bot.send_message(chat,text,parse_mode=ParseMode.HTML,protect_content=PROTECT,link_preview_options=NO_PREVIEW)
+        except Exception as ex: log.warning("coin watch post: %s",str(ex)[:120])
+
+async def _coin_watch_cycle(bot):
+    import html as _html
+    with store.lock:
+        seen=store.data["settings"].setdefault("coin_watch_seen",{})
+        first_run=not seen
+    # 1) news: on the very first run only mark existing items as seen, so old headlines are not posted
+    for title,link,desc in await asyncio.to_thread(_fetch_coin_news):
+        if link in seen: continue
+        seen[link]=time.time()
+        if first_run: continue
+        syms=_coin_mentions(f"{title} {desc}")
+        if not syms: continue
+        await _post_both_channels(bot,(f"📰 <b>خبر — {' / '.join(syms)}</b>\n{_html.escape(title)}\n{_html.escape(link)}\n\n"
+                                       "⚠️ معلومة للمتابعة فقط، وليست توصية شراء أو بيع."))
+    # 2) automatic unlock reminders at 7 days and 1 day before the unlock
+    unlocks=await asyncio.to_thread(_fetch_token_unlocks)
+    today=dt.date.today()
+    for sym,date_s,amt,pct in (unlocks or []):
+        try: ud=dt.date.fromisoformat(date_s)
+        except ValueError: continue
+        left=(ud-today).days
+        for threshold in (7,1):
+            key=f"unlock:{sym}:{date_s}:{threshold}"
+            if key in seen or not (0<left<=threshold): continue
+            seen[key]=time.time()
+            await _post_both_channels(bot,(f"📅 <b>تذكير فك قفل — {sym}</b>\n"
+                f"التاريخ: {date_s} (بعد {left} يوم)\n"
+                + (f"الكمية المفكوكة: {amt}\n" if amt else "")
+                + (f"نسبة المفكوك حالياً: {pct}%\n" if pct is not None else "")
+                + "\n⚠️ معلومة للمتابعة فقط، وليست توصية شراء أو بيع."))
+    with store.lock:
+        if len(seen)>1500:
+            keep=sorted(seen.items(),key=lambda kv:kv[1] if isinstance(kv[1],(int,float)) else 0,reverse=True)[:1000]
+            store.data["settings"]["coin_watch_seen"]=dict(keep)
+        store.save("settings")
+
+async def coin_watch_loop(app):
+    await asyncio.sleep(300)
+    while True:
+        try: await _coin_watch_cycle(app.bot)
+        except Exception as ex: log.warning("coin_watch: %s",str(ex)[:160])
+        await asyncio.sleep(3600)   # hourly, as requested
+
 async def post_init(app):
     global _trendspider_queue
     try: await app.bot.delete_webhook(drop_pending_updates=False)
@@ -8007,6 +8111,7 @@ async def post_init(app):
         asyncio.create_task(predict_loop(app)),asyncio.create_task(market_summary_loop(app)),
         *([asyncio.create_task(short_free_loop(app))] if SHORT_FREE_LOOP else []),asyncio.create_task(alpha_summary_loop(app)),
         asyncio.create_task(bottoms_auto_loop(app)),
+        asyncio.create_task(coin_watch_loop(app)),
         asyncio.create_task(golden_loop(app)),asyncio.create_task(promo_loop(app)),
         asyncio.create_task(whale_hunter_loop(app)),
         asyncio.create_task(weekly_report_loop(app)),asyncio.create_task(trial_notice_loop(app)),
