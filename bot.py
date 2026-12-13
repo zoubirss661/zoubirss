@@ -88,7 +88,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.8.2 · One engine switch (TRENDSPIDER_ENABLED), merged futures universe, live card edits, daily targets · 2026-12-12"
+BOT_VERSION = "Ryma Crypto RC8.8.5 · Signal freshness window 60 min + /source command + Gate/Bybit/Binance fixes · 2026-12-13"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -229,7 +229,7 @@ ALLOW_TREND_MODE=False  # keep unlimited multi-week trend mode OFF; daily trend 
 MIN_SIGNAL_VOL_USDT=50_000.0  # minimum 24h USDT-M Futures quote volume requested by owner
 ALLOW_DEGRADED_SOURCE=os.getenv("ALLOW_DEGRADED_SOURCE","1").strip().lower() in ("1","true","yes")  # owner-approved: linear-Futures fallback venues (OKX/Bybit/...) are used when Binance is blocked; spot candles are never used for signals
 DRIFT_AGAINST_ATR=0.8; DRIFT_CHASE_ATR=1.1                        # price vs signal-bar close, in 4H ATR: moved against us / already ran in our direction (relaxed: fewer valid signals were being cancelled by small drift)
-SIGNAL_MAX_AGE_MIN=12  # publish only shortly after the 4H signal bar closes; stale entries are rejected
+SIGNAL_MAX_AGE_MIN=60  # publish only within 60 min after the 4H signal bar closes (owner-approved); stale entries are rejected
 
 # ===== Ryma v10: single source of truth (live signals, radars, tracking and /bt all read THESE numbers) =====
 V10_RR=(1.0,1.7,2.6,3.8); V10_FRACS=(0.35,0.30,0.20,0.15)      # targets in R and the share closed at each
@@ -583,12 +583,21 @@ async def send_points_flash(msg_obj,pts,uid,bot_username=None):
         try: await sent.edit_text(final,parse_mode=ParseMode.HTML,link_preview_options=NO_PREVIEW)
         except Exception as _ex: log.debug('ignored: %s', _ex)
     except Exception as e: log.warning(f"send_points_flash: {e}")
+_BINANCE_OFF_UNTIL=[0.0]
+def _binance_skip():
+    return time.time()<_BINANCE_OFF_UNTIL[0]
+def _binance_trip(code):
+    if code in (403,451):
+        _BINANCE_OFF_UNTIL[0]=time.time()+1800
+        log.warning("Binance geo-blocked (HTTP %s): skipping Binance for 30 min",code)
+
 def binance_futures_klines(sym,tf,bars=500):
     interval=BINANCE_INTERVAL_MAP.get(tf)
-    if not interval: return None
+    if not interval or _binance_skip(): return None
     try:
         r=requests.get(f"{BINANCE_FAPI_BASE}/fapi/v1/klines",
                        params={"symbol":f"{sym}USDT","interval":interval,"limit":min(bars,1500)},timeout=10)
+        _binance_trip(r.status_code)
         if r.status_code==200:
             data=r.json()
             if isinstance(data,list) and data:
@@ -633,8 +642,10 @@ def all_futures_ticker_rows():
     return rows
 
 def binance_futures_all_tickers():
+    if _binance_skip(): return None
     try:
         r=requests.get(f"{BINANCE_FAPI_BASE}/fapi/v1/ticker/24hr",timeout=15)
+        _binance_trip(r.status_code)
         if r.status_code!=200: return None
         data=r.json()
         if not isinstance(data,list): return None
@@ -678,10 +689,14 @@ class NoData(Exception): pass
 _exch,_ex_lock,_down={},{},{}
 _ex_init=threading.Lock()
 
+_CCXT_ID={"gateio":"gate"}
+def _ccxt_cls(name):
+    return getattr(ccxt,_CCXT_ID.get(name,name))
+
 def get_ex(name):
     with _ex_init:
         if name not in _exch:
-            _exch[name]=getattr(ccxt,name)({"enableRateLimit":True,"timeout":12000})
+            _exch[name]=_ccxt_cls(name)({"enableRateLimit":True,"timeout":12000})
             _ex_lock[name]=threading.Lock()
     return _exch[name]
 
@@ -779,7 +794,7 @@ def get_candles(sym,tf,bars=450,ttl=CANDLE_TTL,min_bars=MIN_BARS,binance_only=Fa
     except Exception as _ex: log.debug('ignored: %s', _ex)
     # Cross-exchange OHLCV fallback is deliberately marked degraded (spot candles may differ from futures).
     if not binance_only:
-        for ex_name in ("okx","bybit","gateio","kucoin"):
+        for ex_name in ("okx","gateio","kucoin"):
             try:
                 rows=_fetch_exchange(ex_name,sym,tf,bars)
                 if not rows or len(rows)<min_bars: continue
@@ -924,7 +939,7 @@ def get_top_movers(force=False):
         return _top_movers_cache[1],_top_movers_cache[2]
     all_rows=_movers_from_binance_mirror()
     # Fallback linear-Futures venues stay active even when spot multi-exchange tools are disabled.
-    for ex_name in ["okx","kucoin","bitget","gateio","mexc","bybit","htx"]:
+    for ex_name in ["okx","kucoin","bitget","gateio","mexc","htx"]:
         all_rows+=_movers_from_ccxt(ex_name)
     best_by_sym={}
     for x in all_rows:
@@ -1281,7 +1296,7 @@ def check_liquidity(sym,min_usd=MIN_DAILY_VOLUME_USD):
 
 def whale_radar(sym):
     try:
-        for ex_name in ["binance","okx","bybit"]:
+        for ex_name in ["binance","okx"]:
             try:
                 ex=get_ex(ex_name)
                 with _ex_lock[ex_name]: trades=ex.fetch_trades(f"{sym}/USDT",limit=200)
@@ -1301,7 +1316,7 @@ def whale_radar(sym):
 
 def liquidity_radar(sym):
     try:
-        for ex_name in ["okx","bybit","gateio","mexc","kucoin"]:
+        for ex_name in ["okx","gateio","mexc","kucoin"]:
             try:
                 ex=get_ex(ex_name)
                 with _ex_lock[ex_name]: ob=ex.fetch_order_book(f"{sym}/USDT",limit=50)
@@ -4858,13 +4873,14 @@ def predictive_scan(symbols):
 def binance_futures_klines_long(sym, tf, bars):
     """Long Binance USD-M history. Returns normalized OHLCV rows or None."""
     interval = BINANCE_INTERVAL_MAP.get(tf)
-    if not interval: return None
+    if not interval or _binance_skip(): return None
     out, end = [], None
     try:
         while len(out) < bars:
             params = {"symbol": f"{sym}USDT", "interval": interval, "limit": 1500}
             if end is not None: params["endTime"] = end
             r = requests.get(f"{BINANCE_FAPI_BASE}/fapi/v1/klines", params=params, timeout=15)
+            _binance_trip(r.status_code)
             if r.status_code != 200:
                 log.warning("V10 history Binance %s %s HTTP %s: %s", sym, tf, r.status_code, r.text[:180])
                 break
@@ -4886,7 +4902,6 @@ _v10_futures_ex = {}
 _v10_futures_locks = {}
 _v10_futures_init_lock = threading.Lock()
 _V10_FUTURE_EXCHANGES = [
-    ("bybit", "bybit", {"defaultType": "swap", "defaultSubType": "linear"}),
     ("okx", "okx", {"defaultType": "swap"}),
     ("kucoin", "kucoinfutures", {"defaultType": "swap"}),
     ("gateio", "gateio", {"defaultType": "swap"}),
@@ -4899,7 +4914,7 @@ def _v10_get_futures_exchange(exchange_id, options):
     key = exchange_id
     with _v10_futures_init_lock:
         if key not in _v10_futures_ex:
-            cls = getattr(ccxt, exchange_id)
+            cls = _ccxt_cls(exchange_id)
             _v10_futures_ex[key] = cls({
                 "enableRateLimit": True, "timeout": 25000,
                 "options": dict(options),
@@ -6130,6 +6145,30 @@ async def cmd_neon(update,ctx):
 
 @admin_only
 @admin_only
+async def cmd_source(update,ctx):
+    "/source [N] — READ-ONLY: shows which engine (TrendSpider or Ryma scanner) published each recent trade."
+    try: n=min(max(int(ctx.args[0]) if ctx.args else 15,5),100)
+    except (ValueError,TypeError): n=15
+    with store.lock:
+        rows=[dict(p) for p in store.data.get("signals",[]) if not p.get("shadow")][-n:]
+    if not rows:
+        await update.message.reply_text("لا توجد صفقات منشورة في السجل بعد."); return
+    counts={}
+    for p in rows:
+        k=str(p.get("trigger") or "غير معروف"); counts[k]=counts.get(k,0)+1
+    lines=["🔎 مصدر آخر الصفقات المنشورة (قراءة فقط)",""]
+    lines.append("الإجمالي حسب المصدر: "+" · ".join(f"{k}: {v}" for k,v in counts.items()))
+    lines.append("")
+    for p in reversed(rows):
+        ts=p.get("created_at") or p.get("opened_at") or p.get("bar_t")
+        try:
+            if ts and float(ts)>1e11: ts=float(ts)/1000.0
+            when=dt.datetime.fromtimestamp(float(ts),tz=dt.timezone.utc).strftime("%m-%d %H:%M UTC") if ts else "—"
+        except Exception: when="—"
+        side="LONG" if int(p.get("side",1))>0 else "SHORT"
+        lines.append(f"• {p.get('coin','?')} {side} · {p.get('tier','?')} · {p.get('trigger','?')} · {when}")
+    await update.message.reply_text("\n".join(lines)[:4000])
+
 async def cmd_diag(update,ctx):
     "/diag [N] — READ-ONLY: mirrors the live Futures scan and counts every publication/posting gate. Never publishes."
     try: n=min(max(int(ctx.args[0]) if ctx.args else 60,10),200)
@@ -7994,7 +8033,7 @@ def main():
     handlers=[
         ("version",cmd_version),("start",cmd_start),("help",cmd_help),("myid",cmd_myid),("vip",cmd_vip),
         ("menu",cmd_menu),("daily",cmd_daily),("cross",cmd_cross),("predict",cmd_predict),
-        ("forcepost",cmd_forcepost),("clearsignals",cmd_clearsignals),("diag",cmd_diag),
+        ("forcepost",cmd_forcepost),("clearsignals",cmd_clearsignals),("diag",cmd_diag),("source",cmd_source),
         ("smartcleanup",cmd_smartcleanup),("debug",cmd_debug),("health",cmd_health),("regime",cmd_regime),("smartmoney",cmd_smartmoney),("active",cmd_active),
         ("post",cmd_post),("bt",cmd_bt),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("perf",cmd_perf),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
         ("scan",cmd_scan),("short",cmd_short),("delist",cmd_delist),("price",cmd_price),
