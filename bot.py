@@ -88,7 +88,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.9.2 · /bt2h research: fees+slippage and 182-day holdout · 2026-12-14"
+BOT_VERSION = "Ryma Crypto RC8.9.3 · /bt2hbatch: 10 coins, 4h vs 2h, net of costs · 2026-12-14"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -6251,6 +6251,51 @@ async def cmd_bt2h(update,ctx):
         log.warning("bt2h failed: %s",ex)
         await wait.edit_text(f"❌ تعذّر التشغيل: {str(ex)[:200]}")
 
+@admin_only
+async def cmd_bt2hbatch(update,ctx):
+    """/bt2hbatch [COIN ...] — RESEARCH: up to 10 coins, 4h vs 2h, net of fees+slippage, 365d and 182-day holdout."""
+    coins=[clean_symbol(c.upper()) for c in (ctx.args or [])][:10] or ["AKE","BEAT","POWER","PIPPIN","EVAA"]
+    coins=list(dict.fromkeys(coins))
+    wait=await update.message.reply_text(f"⏳ اختبار {len(coins)} عملة: 4h مقابل 2h (365 يوم، بعد العمولة). قد يستغرق عدة دقائق.")
+    def _run_one(sym):
+        out={}
+        for tf in ("4h","2h"):
+            bars=int(365*24*3600_000//TF_MS[tf])+260
+            rows,_src=v10_futures_history(sym,tf,bars,minimum_override=260)
+            df=_rows_to_df(rows,tf,bars)
+            out[tf]=_approx_replay_2h(df,tf,last_days=182)
+        return out
+    results={}
+    for k,sym in enumerate(coins,1):
+        try: results[sym]=await asyncio.to_thread(_run_one,sym)
+        except Exception as ex:
+            log.warning("bt2hbatch %s: %s",sym,str(ex)[:120]); results[sym]=None
+        try: await wait.edit_text(f"⏳ {k}/{len(coins)} تم: {sym}")
+        except Exception: pass
+    def _g(r,tf,key,field):
+        try: return r[tf][key][field]
+        except Exception: return None
+    lines=["🔬 اختبار دفعة (بحث فقط، بعد العمولة والانزلاق)","","العملة | 4h كامل | 2h كامل | 4h آخر 182ي | 2h آخر 182ي  (متوسط R)"]
+    cols={"4h_all":[],"2h_all":[],"4h_ho":[],"2h_ho":[]}; wins_ho=0; n_ho=0
+    for sym in coins:
+        r=results.get(sym)
+        if not r:
+            lines.append(f"{sym}: تعذّر الاختبار"); continue
+        vals={"4h_all":_g(r,"4h","all","avg_R"),"2h_all":_g(r,"2h","all","avg_R"),
+              "4h_ho":_g(r,"4h","holdout","avg_R"),"2h_ho":_g(r,"2h","holdout","avg_R")}
+        for k2,v2 in vals.items():
+            if v2 is not None: cols[k2].append(v2)
+        if vals["4h_ho"] is not None and vals["2h_ho"] is not None:
+            n_ho+=1; wins_ho+= 1 if vals["2h_ho"]>vals["4h_ho"] else 0
+        lines.append(f"{sym}: {vals['4h_all']} | {vals['2h_all']} | {vals['4h_ho']} | {vals['2h_ho']}")
+    def _avg(xs): return round(sum(xs)/len(xs),3) if xs else None
+    lines.append("")
+    lines.append(f"المتوسط: 4h كامل {_avg(cols['4h_all'])} · 2h كامل {_avg(cols['2h_all'])} · 4h 182ي {_avg(cols['4h_ho'])} · 2h 182ي {_avg(cols['2h_ho'])}")
+    lines.append(f"2h يتفوق في آخر 182 يوم على {wins_ho} من {n_ho} عملة")
+    try: await wait.edit_text("\n".join(lines)[:4000])
+    except Exception as ex:
+        log.warning("bt2hbatch report: %s",ex); await wait.edit_text("❌ تعذّر إرسال التقرير")
+
 async def cmd_diag(update,ctx):
     "/diag [N] — READ-ONLY: mirrors the live Futures scan and counts every publication/posting gate. Never publishes."
     try: n=min(max(int(ctx.args[0]) if ctx.args else 60,10),200)
@@ -8222,7 +8267,7 @@ def main():
         ("menu",cmd_menu),("daily",cmd_daily),("cross",cmd_cross),("predict",cmd_predict),
         ("forcepost",cmd_forcepost),("clearsignals",cmd_clearsignals),("diag",cmd_diag),("source",cmd_source),
         ("smartcleanup",cmd_smartcleanup),("debug",cmd_debug),("health",cmd_health),("regime",cmd_regime),("smartmoney",cmd_smartmoney),("active",cmd_active),
-        ("post",cmd_post),("bt",cmd_bt),("bt2h",cmd_bt2h),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("perf",cmd_perf),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
+        ("post",cmd_post),("bt",cmd_bt),("bt2h",cmd_bt2h),("bt2hbatch",cmd_bt2hbatch),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("perf",cmd_perf),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
         ("scan",cmd_scan),("short",cmd_short),("delist",cmd_delist),("price",cmd_price),
         ("users",cmd_users),("testchannels",cmd_testchannels),("stats",cmd_stats),
         ("history",cmd_history),("dashboard",cmd_dashboard),
