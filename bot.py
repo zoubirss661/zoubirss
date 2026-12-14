@@ -88,7 +88,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.9.5 · /mood market context (fear & greed + movers, read-only) · 2026-12-14"
+BOT_VERSION = "Ryma Crypto RC8.9.6 · /capbt: mechanical approximation of CAP rules, net of costs, 182-day holdout · 2026-12-14"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -6329,6 +6329,99 @@ async def cmd_mood(update,ctx):
     except Exception as ex:
         log.warning("mood report: %s",ex); await wait.edit_text("❌ تعذّر إرسال التقرير")
 
+def _cap_replay(df4h, df1d, cost_pct, last_days=None):
+    """RESEARCH ONLY — mechanical approximation of the CAP rules as published (not the original, which uses judgement):
+    regime = daily EMA50 vs EMA200 (closed daily bars only); BOS = 4H close beyond the 20-bar swing;
+    OTE = pullback into 61.8%-76.4% of the impulse within 15 bars; confirmation = next 4H close beyond the
+    pullback bar's extreme (CHoCH proxy); stop below the OTE zone + 0.2 ATR; target 2R; max 30 bars; fees+slippage in R."""
+    if df4h is None or df1d is None or len(df4h)<260 or len(df1d)<220: return None
+    h4=df4h.copy().sort_values("t").reset_index(drop=True)
+    d1=df1d.copy().sort_values("t").reset_index(drop=True)
+    d1["ema50"]=d1["close"].astype(float).ewm(span=50,adjust=False).mean()
+    d1["ema200"]=d1["close"].astype(float).ewm(span=200,adjust=False).mean()
+    d1["tc"]=d1["t"].astype("int64")+TF_MS["1d"]          # a daily bar is usable only after it closes
+    h4=pd.merge_asof(h4,d1[["tc","ema50","ema200"]],left_on="t",right_on="tc",direction="backward")
+    c=h4["close"].astype(float); hi=h4["high"].astype(float); lo=h4["low"].astype(float); op=h4["open"].astype(float)
+    tr=pd.concat([hi-lo,(hi-c.shift()).abs(),(lo-c.shift()).abs()],axis=1).max(axis=1)
+    atr=tr.rolling(14).mean().values
+    cl=c.values; H=hi.values; L=lo.values; O=op.values; T=h4["t"].astype("int64").values
+    e50=h4["ema50"].values; e200=h4["ema200"].values
+    cutoff=(int(T[-1])-int(last_days)*86_400_000) if last_days else None
+    if cost_pct is None: cost_pct=2*(RESEARCH_FEE_PCT_PER_SIDE+RESEARCH_SLIP_PCT_PER_SIDE)
+    trades=[]; n=len(h4); i=220
+    while i<n-40:
+        if np.isnan(e200[i]) or np.isnan(atr[i]) or atr[i]<=0: i+=1; continue
+        side=0
+        if e50[i]>e200[i] and cl[i]>H[i-20:i].max(): side=1
+        elif e50[i]<e200[i] and cl[i]<L[i-20:i].min(): side=-1
+        if side==0: i+=1; continue
+        if side==1:
+            imp_lo=L[i-20:i].min(); imp_hi=cl[i]; rng=imp_hi-imp_lo
+            z_hi=imp_hi-0.618*rng; z_lo=imp_hi-0.764*rng
+        else:
+            imp_hi=H[i-20:i].max(); imp_lo=cl[i]; rng=imp_hi-imp_lo
+            z_lo=imp_lo+0.618*rng; z_hi=imp_lo+0.764*rng
+        if rng<=0: i+=1; continue
+        entry_k=None; stop=None
+        for j in range(i+1,min(i+16,n-2)):
+            in_zone = (L[j]<=z_hi and H[j]>=z_lo)
+            if not in_zone: continue
+            k=j+1                                   # confirmation bar (CHoCH proxy)
+            if side==1 and cl[k]>H[j]: entry_k=k+1; stop=(z_lo-0.2*atr[i]); break
+            if side==-1 and cl[k]<L[j]: entry_k=k+1; stop=(z_hi+0.2*atr[i]); break
+        if entry_k is None or entry_k>=n-1: i+=1; continue
+        entry=O[entry_k]; risk=abs(entry-stop)
+        if risk<=0 or entry<=0 or (side==1 and stop>=entry) or (side==-1 and stop<=entry): i+=1; continue
+        tp=entry+2*risk if side==1 else entry-2*risk
+        outcome=None; exit_i=min(entry_k+30,n-1)
+        for m in range(entry_k,min(entry_k+30,n)):
+            if side==1:
+                if L[m]<=stop: outcome=-1.0; exit_i=m; break
+                if H[m]>=tp: outcome=2.0; exit_i=m; break
+            else:
+                if H[m]>=stop: outcome=-1.0; exit_i=m; break
+                if L[m]<=tp: outcome=2.0; exit_i=m; break
+        if outcome is None: outcome=((cl[exit_i]-entry)*side)/risk
+        cost_R=(cost_pct/100.0)*entry/risk
+        trades.append((int(T[entry_k]),outcome-cost_R))
+        i=exit_i+1
+    def _stats(rows):
+        if not rows: return {"trades":0}
+        vals=[x for _,x in rows]; wins=sum(1 for x in vals if x>0)
+        return {"trades":len(vals),"win_rate":round(100*wins/len(vals),1),
+                "avg_R":round(sum(vals)/len(vals),2),"total_R":round(sum(vals),1)}
+    out={"all":_stats(trades)}
+    if cutoff is not None: out["holdout"]=_stats([x for x in trades if x[0]>=cutoff])
+    return out
+
+@admin_only
+async def cmd_capbt(update,ctx):
+    """/capbt SYMBOL [days] — RESEARCH: mechanical approximation of the published CAP rules, net of fees+slippage, 182-day holdout."""
+    if not ctx.args:
+        await update.message.reply_text("الاستعمال: /capbt BTC 730"); return
+    sym=clean_symbol(ctx.args[0].upper())
+    try: days=max(400,min(int(ctx.args[1]),1460)) if len(ctx.args)>1 else 730
+    except ValueError: days=730
+    wait=await update.message.reply_text(f"⏳ اختبار CAP (تطبيق آلي تقريبي) على {sym} · {days} يوم")
+    def _run():
+        b4=int(days*24*3600_000//TF_MS["4h"])+260
+        b1=int(days)+260
+        r4,_=v10_futures_history(sym,"4h",b4,minimum_override=260)
+        r1,_=v10_futures_history(sym,"1d",b1,minimum_override=220)
+        return _cap_replay(_rows_to_df(r4,"4h",b4),_rows_to_df(r1,"1d",b1),None,last_days=182)
+    try:
+        r=await asyncio.to_thread(_run)
+        if not r: await wait.edit_text("❌ بيانات غير كافية"); return
+        a=r["all"]; h=r.get("holdout",{})
+        lines=[f"🔬 CAP (تطبيق آلي تقريبي، ليس البروتوكول الأصلي) · {sym} · {days} يوم",
+               "بعد العمولة والانزلاق",""]
+        lines.append(f"كامل: صفقات {a.get('trades',0)} · إصابة {a.get('win_rate','-')}% · متوسط {a.get('avg_R','-')}R · إجمالي {a.get('total_R','-')}R")
+        lines.append(f"آخر 182 يوم: صفقات {h.get('trades',0)} · متوسط {h.get('avg_R','-')}R · إجمالي {h.get('total_R','-')}R")
+        await wait.edit_text("\n".join(lines)[:4000])
+    except Exception as ex:
+        log.warning("capbt failed: %s",ex)
+        await wait.edit_text(f"❌ تعذّر التشغيل: {str(ex)[:200]}")
+
 async def cmd_diag(update,ctx):
     "/diag [N] — READ-ONLY: mirrors the live Futures scan and counts every publication/posting gate. Never publishes."
     try: n=min(max(int(ctx.args[0]) if ctx.args else 60,10),200)
@@ -8300,7 +8393,7 @@ def main():
         ("menu",cmd_menu),("daily",cmd_daily),("cross",cmd_cross),("predict",cmd_predict),
         ("forcepost",cmd_forcepost),("clearsignals",cmd_clearsignals),("diag",cmd_diag),("source",cmd_source),
         ("smartcleanup",cmd_smartcleanup),("debug",cmd_debug),("health",cmd_health),("regime",cmd_regime),("smartmoney",cmd_smartmoney),("active",cmd_active),
-        ("post",cmd_post),("bt",cmd_bt),("bt2h",cmd_bt2h),("bt2hbatch",cmd_bt2hbatch),("mood",cmd_mood),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("perf",cmd_perf),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
+        ("post",cmd_post),("bt",cmd_bt),("bt2h",cmd_bt2h),("bt2hbatch",cmd_bt2hbatch),("mood",cmd_mood),("capbt",cmd_capbt),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("perf",cmd_perf),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
         ("scan",cmd_scan),("short",cmd_short),("delist",cmd_delist),("price",cmd_price),
         ("users",cmd_users),("testchannels",cmd_testchannels),("stats",cmd_stats),
         ("history",cmd_history),("dashboard",cmd_dashboard),
