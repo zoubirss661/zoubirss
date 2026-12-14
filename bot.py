@@ -88,7 +88,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.9 · Coin watch (BEAT/POWER/LAB/PIPPIN/AKE): hourly news + automatic unlock reminders · 2026-12-13"
+BOT_VERSION = "Ryma Crypto RC8.9.1 · Coin watch + /bt2h research command (2h vs 4h, approximate) · 2026-12-14"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -214,7 +214,7 @@ ALPHA_MAJORS_EXCLUDE = {"BTC","ETH","BNB","SOL","XRP","ADA","DOGE","AVAX","LINK"
 TRIAL_DAYS = 7
 VIP_FORCE_DAY = 12 
 FEE, SLIP = 0.0008, 0.0005
-TF_MS = {"15m":900_000,"30m":1_800_000,"1h":3_600_000,"4h":14_400_000,"1d":86_400_000}
+TF_MS = {"15m":900_000,"30m":1_800_000,"1h":3_600_000,"2h":7_200_000,"4h":14_400_000,"1d":86_400_000}
 CANDLE_TTL, PRICE_TTL = 180, 10  # live trade events need a fresh quote on each tracker pass
 MIN_BARS = 215; CHART_BARS = 90; SCAN_WORKERS = 4; MAX_OPEN = 100
 VIP_POSTS_PER_CYCLE=3; FREE_POSTS_PER_CYCLE=5; FREE_MAX_PER_DAY=16; VIP_MAX_PER_DAY=12  # owner targets: FREE 10-16 / VIP 7-12 per day (caps; minimums are reached only by real setups)
@@ -6169,6 +6169,73 @@ async def cmd_source(update,ctx):
         lines.append(f"• {p.get('coin','?')} {side} · {p.get('tier','?')} · {p.get('trigger','?')} · {when}")
     await update.message.reply_text("\n".join(lines)[:4000])
 
+def _approx_replay_2h(df, tf_label):
+    """RESEARCH ONLY: simplified LONG/SHORT rules on one timeframe (close vs EMA200, Donchian20 break / Keltner-style
+    breakdown, RVOL>1.2 for LONG). Entry = next bar open, stop 1.5 ATR, target 2R, max 30 bars, conservative tie = stop.
+    Not the live SYS engine; used only to compare 2h vs 4h on the same rules."""
+    if df is None or len(df)<260: return None
+    d=df.copy()
+    c,h,l,v=d["close"].astype(float),d["high"].astype(float),d["low"].astype(float),d["volume"].astype(float)
+    d["ema200"]=c.ewm(span=200,adjust=False).mean(); d["ema50"]=c.ewm(span=50,adjust=False).mean()
+    d["sma20"]=c.rolling(20).mean(); d["don_hi"]=h.rolling(20).max().shift(1); d["don_lo"]=l.rolling(20).min().shift(1)
+    tr=pd.concat([h-l,(h-c.shift()).abs(),(l-c.shift()).abs()],axis=1).max(axis=1)
+    d["atr"]=tr.rolling(14).mean(); d["rvol"]=v/v.rolling(20).mean()
+    trades=[]; i=220; n=len(d)
+    while i<n-2:
+        r=d.iloc[i]
+        if pd.isna(r["atr"]) or r["atr"]<=0: i+=1; continue
+        side=0
+        if r["close"]>r["ema200"] and r["close"]>r["don_hi"] and r["rvol"]>1.2: side=1
+        elif r["close"]<r["ema200"] and r["ema50"]<r["ema200"] and r["close"]<r["sma20"]-2*r["atr"]: side=-1
+        if side==0: i+=1; continue
+        entry=float(d.iloc[i+1]["open"]); risk=1.5*float(r["atr"])
+        stop=entry-risk if side==1 else entry+risk
+        tp=entry+2*risk if side==1 else entry-2*risk
+        outcome=0.0; exit_i=min(i+1+30,n-1)
+        for j in range(i+1,min(i+1+30,n)):
+            bh,bl=float(d.iloc[j]["high"]),float(d.iloc[j]["low"])
+            if side==1:
+                if bl<=stop: outcome=-1.0; exit_i=j; break
+                if bh>=tp: outcome=2.0; exit_i=j; break
+            else:
+                if bh>=stop: outcome=-1.0; exit_i=j; break
+                if bl<=tp: outcome=2.0; exit_i=j; break
+        else:
+            last=float(d.iloc[exit_i]["close"]); outcome=((last-entry)*side)/risk
+        trades.append(outcome); i=exit_i+1
+    if not trades: return {"tf":tf_label,"trades":0}
+    wins=sum(1 for x in trades if x>0)
+    return {"tf":tf_label,"trades":len(trades),"win_rate":round(100*wins/len(trades),1),
+            "avg_R":round(sum(trades)/len(trades),2),"total_R":round(sum(trades),1)}
+
+@admin_only
+async def cmd_bt2h(update,ctx):
+    """/bt2h SYMBOL [days] — RESEARCH: same simplified rules on 2h vs 4h candles (approximate, not the live engine)."""
+    if not ctx.args:
+        await update.message.reply_text("الاستعمال: /bt2h BEAT 365"); return
+    sym=clean_symbol(ctx.args[0].upper())
+    try: days=max(60,min(int(ctx.args[1]),730)) if len(ctx.args)>1 else 365
+    except ValueError: days=365
+    wait=await update.message.reply_text(f"⏳ مقارنة 2h مقابل 4h على {sym} · {days} يوم (بحث فقط)")
+    def _run():
+        out=[]
+        for tf in ("4h","2h"):
+            bars=int(days*24*3600_000//TF_MS[tf])+260
+            rows,_src=v10_futures_history(sym,tf,bars,minimum_override=260)
+            df=_rows_to_df(rows,tf,bars)
+            out.append(_approx_replay_2h(df,tf))
+        return out
+    try:
+        res=await asyncio.to_thread(_run)
+        lines=[f"🔬 مقارنة تقريبية (بحث فقط) · {sym} · {days} يوم","قواعد مبسطة، ليست محرك SYS الحي",""]
+        for r in res:
+            if not r or r.get("trades",0)==0: lines.append(f"{r['tf'] if r else '?'}: لا توجد صفقات"); continue
+            lines.append(f"{r['tf']}: صفقات {r['trades']} · إصابة {r['win_rate']}% · متوسط {r['avg_R']}R · إجمالي {r['total_R']}R")
+        await wait.edit_text("\n".join(lines)[:4000])
+    except Exception as ex:
+        log.warning("bt2h failed: %s",ex)
+        await wait.edit_text(f"❌ تعذّر التشغيل: {str(ex)[:200]}")
+
 async def cmd_diag(update,ctx):
     "/diag [N] — READ-ONLY: mirrors the live Futures scan and counts every publication/posting gate. Never publishes."
     try: n=min(max(int(ctx.args[0]) if ctx.args else 60,10),200)
@@ -8140,7 +8207,7 @@ def main():
         ("menu",cmd_menu),("daily",cmd_daily),("cross",cmd_cross),("predict",cmd_predict),
         ("forcepost",cmd_forcepost),("clearsignals",cmd_clearsignals),("diag",cmd_diag),("source",cmd_source),
         ("smartcleanup",cmd_smartcleanup),("debug",cmd_debug),("health",cmd_health),("regime",cmd_regime),("smartmoney",cmd_smartmoney),("active",cmd_active),
-        ("post",cmd_post),("bt",cmd_bt),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("perf",cmd_perf),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
+        ("post",cmd_post),("bt",cmd_bt),("bt2h",cmd_bt2h),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("perf",cmd_perf),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
         ("scan",cmd_scan),("short",cmd_short),("delist",cmd_delist),("price",cmd_price),
         ("users",cmd_users),("testchannels",cmd_testchannels),("stats",cmd_stats),
         ("history",cmd_history),("dashboard",cmd_dashboard),
