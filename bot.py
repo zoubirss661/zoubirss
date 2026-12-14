@@ -88,7 +88,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.9.3 · /bt2hbatch: 10 coins, 4h vs 2h, net of costs · 2026-12-14"
+BOT_VERSION = "Ryma Crypto RC8.9.5 · /mood market context (fear & greed + movers, read-only) · 2026-12-14"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -229,7 +229,7 @@ ALLOW_TREND_MODE=False  # keep unlimited multi-week trend mode OFF; daily trend 
 MIN_SIGNAL_VOL_USDT=50_000.0  # minimum 24h USDT-M Futures quote volume requested by owner
 ALLOW_DEGRADED_SOURCE=os.getenv("ALLOW_DEGRADED_SOURCE","1").strip().lower() in ("1","true","yes")  # owner-approved: linear-Futures fallback venues (OKX/Bybit/...) are used when Binance is blocked; spot candles are never used for signals
 DRIFT_AGAINST_ATR=0.8; DRIFT_CHASE_ATR=1.1                        # price vs signal-bar close, in 4H ATR: moved against us / already ran in our direction (relaxed: fewer valid signals were being cancelled by small drift)
-SIGNAL_MAX_AGE_MIN=60  # publish only within 60 min after the 4H signal bar closes (owner-approved); stale entries are rejected
+SIGNAL_MAX_AGE_MIN=240  # publish any valid signal of the closed 4H bar: window = the full 4 hours (drift/entry filters still reject stale entries)
 
 # ===== Ryma v10: single source of truth (live signals, radars, tracking and /bt all read THESE numbers) =====
 V10_RR=(1.0,1.7,2.6,3.8); V10_FRACS=(0.35,0.30,0.20,0.15)      # targets in R and the share closed at each
@@ -6296,6 +6296,39 @@ async def cmd_bt2hbatch(update,ctx):
     except Exception as ex:
         log.warning("bt2hbatch report: %s",ex); await wait.edit_text("❌ تعذّر إرسال التقرير")
 
+def _fetch_fear_greed():
+    try:
+        r=requests.get("https://api.alternative.me/fng/?limit=1",timeout=10)
+        if r.status_code!=200: return None
+        d=(r.json().get("data") or [{}])[0]
+        return int(d.get("value")), str(d.get("value_classification",""))
+    except Exception as ex:
+        log.debug("fear&greed: %s",str(ex)[:120]); return None
+
+@admin_only
+async def cmd_mood(update,ctx):
+    """/mood — READ-ONLY market context: Fear & Greed index + top movers across the merged futures universe.
+    Context only; not a signal source (research shows these alone do not produce a reliable edge)."""
+    wait=await update.message.reply_text("⏳ جاري جلب مؤشر الخوف والطمع وأعلى الحركات...")
+    fg=await asyncio.to_thread(_fetch_fear_greed)
+    rows=await asyncio.to_thread(all_futures_ticker_rows)
+    lines=["🧭 سياق السوق (قراءة فقط، ليس إشارة)",""]
+    if fg: lines.append(f"😨 الخوف والطمع: {fg[0]} ({fg[1]})")
+    else: lines.append("😨 الخوف والطمع: تعذّر الجلب")
+    ranked=[r for r in rows if float(r.get("volume") or 0)>=MIN_SIGNAL_VOL_USDT]
+    ranked.sort(key=lambda r: float(r.get("change") or 0), reverse=True)
+    if ranked:
+        lines.append(""); lines.append("🚀 أعلى 5 رابحين (24س، حجم فوق الحد):")
+        for r in ranked[:5]: lines.append(f"• {r['symbol']} {float(r['change']):+.1f}%")
+        lines.append(""); lines.append("📉 أعلى 5 خاسرين (24س، حجم فوق الحد):")
+        for r in ranked[-5:][::-1]: lines.append(f"• {r['symbol']} {float(r['change']):+.1f}%")
+    else:
+        lines.append(""); lines.append("لا توجد بيانات حركة حالياً.")
+    lines.append(""); lines.append("⚠️ للمتابعة فقط. الأبحاث المنشورة لا تثبت ربح ثابت من هذه المؤشرات وحدها.")
+    try: await wait.edit_text("\n".join(lines)[:4000])
+    except Exception as ex:
+        log.warning("mood report: %s",ex); await wait.edit_text("❌ تعذّر إرسال التقرير")
+
 async def cmd_diag(update,ctx):
     "/diag [N] — READ-ONLY: mirrors the live Futures scan and counts every publication/posting gate. Never publishes."
     try: n=min(max(int(ctx.args[0]) if ctx.args else 60,10),200)
@@ -8267,7 +8300,7 @@ def main():
         ("menu",cmd_menu),("daily",cmd_daily),("cross",cmd_cross),("predict",cmd_predict),
         ("forcepost",cmd_forcepost),("clearsignals",cmd_clearsignals),("diag",cmd_diag),("source",cmd_source),
         ("smartcleanup",cmd_smartcleanup),("debug",cmd_debug),("health",cmd_health),("regime",cmd_regime),("smartmoney",cmd_smartmoney),("active",cmd_active),
-        ("post",cmd_post),("bt",cmd_bt),("bt2h",cmd_bt2h),("bt2hbatch",cmd_bt2hbatch),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("perf",cmd_perf),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
+        ("post",cmd_post),("bt",cmd_bt),("bt2h",cmd_bt2h),("bt2hbatch",cmd_bt2hbatch),("mood",cmd_mood),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("perf",cmd_perf),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
         ("scan",cmd_scan),("short",cmd_short),("delist",cmd_delist),("price",cmd_price),
         ("users",cmd_users),("testchannels",cmd_testchannels),("stats",cmd_stats),
         ("history",cmd_history),("dashboard",cmd_dashboard),
