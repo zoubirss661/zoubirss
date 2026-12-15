@@ -218,7 +218,7 @@ ALLOW_TREND_MODE=False  # keep unlimited multi-week trend mode OFF; daily trend 
 MIN_SIGNAL_VOL_USDT=50_000.0  # minimum 24h USDT-M Futures quote volume requested by owner
 ALLOW_DEGRADED_SOURCE=os.getenv("ALLOW_DEGRADED_SOURCE","1").strip().lower() in ("1","true","yes")  # owner-approved: linear-Futures fallback venues (OKX/Bybit/...) are used when Binance is blocked; spot candles are never used for signals
 DRIFT_AGAINST_ATR=0.8; DRIFT_CHASE_ATR=1.1                        # price vs signal-bar close, in 4H ATR: moved against us / already ran in our direction (relaxed: fewer valid signals were being cancelled by small drift)
-SIGNAL_MAX_AGE_MIN=240  # publish any valid signal of the closed 4H bar: window = the full 4 hours (drift/entry filters still reject stale entries)
+SIGNAL_MAX_AGE_MIN=240  # fallback validity window for closed-bar alerts; intrabar alerts expire when their 4H candle ends
 
 # ===== Ryma v10: single source of truth (live signals, radars, tracking and /bt all read THESE numbers) =====
 V10_RR=(1.0,1.7,2.6,3.8); V10_FRACS=(0.35,0.30,0.20,0.15)      # targets in R and the share closed at each
@@ -696,13 +696,17 @@ def default_tf(sym): return "4h"
 def ryma_timeframes(sym):
     return ("4h", "1h", "15m")   # the engine always uses this stack, for every coin
 
-def _rows_to_df(rows,tf,bars):
+def _rows_to_df(rows,tf,bars,include_forming=False):
     cols=["t","open","high","low","close","volume"]
     if not rows: return pd.DataFrame(columns=cols)
     df=pd.DataFrame(rows,columns=cols).dropna()
     df=df.drop_duplicates("t").sort_values("t").reset_index(drop=True)
     df["t"]=df["t"].astype("int64")
-    df=df[df["t"]+TF_MS[tf]<=int(time.time()*1000)]
+    now_ms=int(time.time()*1000)
+    if include_forming:
+        df=df[df["t"]<=now_ms]
+    else:
+        df=df[df["t"]+TF_MS[tf]<=now_ms]
     return df.tail(bars).reset_index(drop=True)
 
 def _fetch_exchange(name,sym,tf,bars):
@@ -742,9 +746,9 @@ def normalize_futures_source(source):
     if s.endswith("_linear_swap"): return s
     return "binance_fut"
 
-def get_candles(sym,tf,bars=450,ttl=CANDLE_TTL,min_bars=MIN_BARS,binance_only=False,preferred_source=None):
+def get_candles(sym,tf,bars=450,ttl=CANDLE_TTL,min_bars=MIN_BARS,binance_only=False,preferred_source=None,include_forming=False):
     preferred_source=normalize_futures_source(preferred_source) if preferred_source else None
-    key=(sym,tf,bars,min_bars,binance_only,preferred_source)
+    key=(sym,tf,bars,min_bars,binance_only,preferred_source,True) if include_forming else (sym,tf,bars,min_bars,binance_only,preferred_source)
     if len(_candle_cache)>400: _candle_cache.clear()
     hit=_candle_cache.get(key)
     if hit and time.time()-hit[0]<ttl: return hit[1]
@@ -753,7 +757,7 @@ def get_candles(sym,tf,bars=450,ttl=CANDLE_TTL,min_bars=MIN_BARS,binance_only=Fa
         try:
             rows=binance_futures_klines(sym,tf,bars)
             if rows and len(rows)>=min_bars:
-                df=_rows_to_df(rows,tf,bars)
+                df=_rows_to_df(rows,tf,bars,include_forming=include_forming)
                 if len(df)>=min_bars and df["close"].min()>0 and df["high"].max()>0:
                     df.attrs.update(source="binance_fut",degraded=False,market_type="future")
                     _candle_cache[key]=(time.time(),df); return df
@@ -761,9 +765,9 @@ def get_candles(sym,tf,bars=450,ttl=CANDLE_TTL,min_bars=MIN_BARS,binance_only=Fa
     # For a tracked trade, pin every candle request to the same Futures venue used for its entry.
     if not binance_only:
         try:
-            rows, futures_source = v10_futures_history(sym,tf,bars,preferred_source=preferred_source,minimum_override=min_bars)
+            rows, futures_source = v10_futures_history(sym,tf,bars,preferred_source=preferred_source,minimum_override=min_bars,include_forming=include_forming)
             if rows and len(rows)>=min_bars:
-                df=_rows_to_df(rows,tf,bars)
+                df=_rows_to_df(rows,tf,bars,include_forming=include_forming)
                 if len(df)>=min_bars and df["close"].min()>0 and df["high"].max()>0:
                     df.attrs.update(source=futures_source,degraded=(futures_source not in ("binance_fut","binance_usdm")),
                                     market_type="future")
@@ -1822,6 +1826,7 @@ def fib_levels(df,lookback=SR_LOOKBACK):
     except Exception: return []
 
 _analysis_cache={}
+_analysis_live_cache={}
 _ai_decision_cache={}
 _ai_http_session=requests.Session()
 _ai_api_lock=threading.Lock()
@@ -2250,9 +2255,11 @@ def sys_decision(sym,d4,price=None,params=None,d1h=None):
     if too_wide: opp=False; grade="C"        # abstain: volatility too high for a realistic 2.5%-12% target band
     reasons=[f"النظام: {cfg['name']} ({'LONG' if side==1 else 'SHORT'}) على 4H"]+[f"{'✅' if v else '❌'} {n}" for n,v in conds[side]]
     warnings=[]
+    bar_forming=bool(int(d4["t"].iloc[-1])+TF_MS[SYS_TF]>int(time.time()*1000))
     if too_wide: warnings.append(f"تقلب مرتفع جداً: الوقف سيكون {lv['stop_pct']}% (> {DYN_MAX_STOP_PCT:g}%) — لا إشارة")
     if not opp:
-        warnings.append("ليست فرصة مؤكدة (درجة C): شروط النظام غير مكتملة على آخر شمعة 4H مغلقة — قراءة رادار للمراقبة فقط")
+        candle_state="الحالية قيد التشكّل" if int(d4["t"].iloc[-1])+TF_MS[SYS_TF]>int(time.time()*1000) else "الأخيرة المغلقة"
+        warnings.append(f"ليست فرصة مؤكدة (درجة C): شروط النظام غير مكتملة على شمعة 4H {candle_state} — قراءة مراقبة فقط")
         if side_lean:
             warnings.append("⚠️ حتى اتجاه LONG/SHORT هنا تقديري وغير حاسم (الفرق بين الجهتين بسيط) — لا تُفتح صفقة فعلية بناءً عليه وحده")
         if side==1 and np.isfinite(info["dch20"]) and info["close"]>0:
@@ -2274,7 +2281,7 @@ def sys_decision(sym,d4,price=None,params=None,d1h=None):
                        "long_met":nmet[1],"short_met":nmet[-1]},
             "conds":{s:[(n,bool(v)) for n,v in conds[s]] for s in (1,-1)},
             "atr":atr,"lv":lv,"forced":not opp,"strategy":f"Ryma {cfg['name']}","entry_ok":entry_ok,"entry_drift_atr":round(float(drift),2),
-            "bar_t":int(d4["t"].iloc[-1]),"signal_close":info["close"],
+            "bar_t":int(d4["t"].iloc[-1]),"bar_forming":bar_forming,"signal_close":info["close"],
             "confidence":None,"confidence_type":"not_calibrated",
             "setup":cfg["name"],"invalidation":"ضرب وقف الخسارة"}
 
@@ -2292,11 +2299,11 @@ def v10_levels(price,side,atr,atr_1h=None,params=None):
     return sys_levels(price,side,atr,None)
 
 
-def analyze(sym):
-    """Live analysis = the SYS system evaluated on the last CLOSED 4H futures candle (exactly what /bt replays)."""
+def analyze(sym,include_forming=False):
+    """Live analysis can include the forming 4H candle only when explicitly requested by autopost."""
     tf=SYS_TF
     _minb=SYS_MIN_BARS_TREND if sys_params().get("mode") in ("trend","ladder") else SYS_MIN_BARS
-    df_raw=get_candles(sym,tf,SYS_FETCH_BARS,ttl=180,min_bars=_minb)
+    df_raw=get_candles(sym,tf,SYS_FETCH_BARS,ttl=(30 if include_forming else 180),min_bars=_minb,include_forming=include_forming)
     source=df_raw.attrs.get("source","unknown")
     def _futures_venue(src):
         if src in ("binance_fut","binance_usdm"): return "binance"
@@ -2306,9 +2313,12 @@ def analyze(sym):
         raise NoData(f"{sym}: Futures candles unavailable ({source}); signal withheld")
     degraded=_futures_venue(source)!="binance"
     now_ms=int(time.time()*1000)
-    df_raw=df_raw[df_raw["t"]+TF_MS[tf]<=now_ms].reset_index(drop=True)
+    # Live autopost evaluates the current, still-forming 4H Futures candle.
+    # Historical/backtest callers keep include_forming=False and remain close-only.
+    df_raw=df_raw[df_raw["t"]<=now_ms].reset_index(drop=True)
     if len(df_raw)<_minb: raise NoData(f"{sym}: شموع 4H غير كافية ({len(df_raw)}/{_minb})")
     bar_t=int(df_raw["t"].iloc[-1])
+    bar_forming=bool(bar_t+TF_MS[tf]>now_ms)
     if now_ms-(bar_t+TF_MS[tf])>2*TF_MS[tf]: raise NoData(f"{sym}: بيانات 4H قديمة (آخر شمعة مغلقة قبل أكثر من 8 ساعات)؛ لا إشارة")
     price=0.0
     try:
@@ -2369,7 +2379,7 @@ def analyze(sym):
       opportunity=opp,ok=int(decision["factors"].get("conds_met",0)),total=int(decision["factors"].get("conds_total",4)),wait=False,forced=not opp,wait_reasons=warnings,
       reasons=decision.get("reasons",[]),warnings=list(dict.fromkeys(warnings)),score=decision.get("score",0),
       confidence=None,confidence_type="not_calibrated",watch=None,trends={"1d":bias_d,"4h":0,"1h":0},
-      lv=lv,price=price,degraded=degraded,source=source,entry_ok=bool(decision.get("entry_ok",True)),entry_drift_atr=decision.get("entry_drift_atr"),bar_t=int(decision.get("bar_t") or bar_t),bar_t_1h=bar_t,
+      lv=lv,price=price,degraded=degraded,source=source,entry_ok=bool(decision.get("entry_ok",True)),entry_drift_atr=decision.get("entry_drift_atr"),bar_t=int(decision.get("bar_t") or bar_t),bar_forming=bool(decision.get("bar_forming",bar_forming)),bar_t_1h=bar_t,
       rsi=float(df.iloc[-1]["rsi"]) if pd.notna(df.iloc[-1]["rsi"]) else 50.0,
       macd=float(df.iloc[-1]["macd"]) if pd.notna(df.iloc[-1]["macd"]) else 0.0,
       candle=candle,trend=trend,trend_d=("down" if bias_d==-1 else ("up" if bias_d==1 else "range")),
@@ -2378,15 +2388,17 @@ def analyze(sym):
       ai_context=ai_context,ai_model=RYMA_AI_MODEL,invalidation=decision.get("invalidation",""))
 
 
-def get_analysis(sym,force=False):
-    if len(_analysis_cache)>300: _analysis_cache.clear()
-    hit=_analysis_cache.get(sym)
-    if hit and not force and time.time()-hit[0]<45: return hit[1]
-    res=analyze(sym); _analysis_cache[sym]=(time.time(),res); return res
+def get_analysis(sym,force=False,include_forming=False):
+    cache=_analysis_live_cache if include_forming else _analysis_cache
+    if len(cache)>300: cache.clear()
+    hit=cache.get(sym)
+    ttl=20 if include_forming else 45
+    if hit and not force and time.time()-hit[0]<ttl: return hit[1]
+    res=analyze(sym,include_forming=include_forming); cache[sym]=(time.time(),res); return res
 
-def scan_sync(symbols,workers=SCAN_WORKERS):
+def scan_sync(symbols,workers=SCAN_WORKERS,include_forming=False):
     def one(s):
-        try: return get_analysis(s)
+        try: return get_analysis(s,include_forming=include_forming)
         except Exception: return None
     with ThreadPoolExecutor(workers) as ex:
         return [r for r in ex.map(one,symbols) if r]
@@ -3665,6 +3677,8 @@ def caption_core(res,tier="free",lang="ar"):
             lines.append("")
             pat_names=" | ".join(f"{p['name']}{'[' + p.get('tf','').upper() + ']' if p.get('tf') else ''}" for p in pats[:2])
             lines.append(f"🕯 Pattern: {pat_names}")
+        if res.get("bar_forming"):
+            lines+=["","⚠️ <b>Live 4H candle:</b> this signal formed before candle close and may change."]
         if grade=="C": lines+=["","👁 <b>Watch setup:</b> enter only after breakout/breakdown is confirmed"]
         if res.get("forced") or grade == "C":
             lines += ["",
@@ -3709,6 +3723,8 @@ def caption_core(res,tier="free",lang="ar"):
         lines.append("")
         pat_names=" | ".join(f"{p['name']}{'[' + p.get('tf','').upper() + ']' if p.get('tf') else ''}" for p in pats[:2])
         lines.append(f"🕯 النموذج: {pat_names}")
+    if res.get("bar_forming"):
+        lines+=["","⚠️ <b>تنبيه:</b> هذه إشارة أثناء تشكّل شمعة 4 ساعات وقد تتغير قبل إغلاقها."]
     if grade=="C": lines+=["","👁 <b>صفقة مراقبة:</b> ادخل فقط بعد تأكيد الاختراق أو الكسر"]
     if res.get("forced") or grade == "C":
         lines += ["",
@@ -3978,6 +3994,8 @@ def _signal_caption(res, tier="vip"):
     lines.append(f"🛑 Stop Loss: <code>{fmt(lv['sl'])}</code>")
     if tier=="free" and res.get("free_mirror"):
         lines += ["", "🔁 نسخة مجانية من إشارة VIP"]
+    if res.get("bar_forming"):
+        lines += ["", "⚠️ تنبيه: هذه إشارة أثناء تشكّل شمعة 4 ساعات وقد تتغير قبل إغلاقها."]
     lines += ["", RISK_WARNING_AR]
     return "\n".join(lines)
 
@@ -4161,10 +4179,16 @@ def _refresh_entry_for_publish(res):
         tf=str(res.get("tf") or SYS_TF)
         if not sym or side not in (-1,1) or not lv:
             return False, "بيانات الدخول غير مكتملة"
-        bar_end=int(res.get("bar_t") or 0)+TF_MS.get(tf,TF_MS["4h"])
-        age_min=(time.time()*1000-bar_end)/60000.0
-        if age_min<0 or age_min>SIGNAL_MAX_AGE_MIN:
-            return False, f"الإشارة قديمة ({age_min:.1f} دقيقة بعد إغلاق الشمعة)"
+        bar_start=int(res.get("bar_t") or 0)
+        bar_end=bar_start+TF_MS.get(tf,TF_MS["4h"])
+        now_ms=int(time.time()*1000)
+        if res.get("bar_forming"):
+            if not (bar_start<=now_ms<bar_end):
+                return False, "انتهت الشمعة التي تكوّنت عليها الإشارة؛ يلزم تقييم الشمعة الجديدة"
+        else:
+            age_min=(now_ms-bar_end)/60000.0
+            if age_min<0 or age_min>SIGNAL_MAX_AGE_MIN:
+                return False, f"الإشارة قديمة ({age_min:.1f} دقيقة بعد إغلاق الشمعة)"
         source=normalize_futures_source(res.get("source","binance_fut"))
         price,actual_source=live_price(sym,source)
         if not price or not np.isfinite(price) or price<=0:
@@ -4279,12 +4303,15 @@ _vip_day={"d":"","n":0}
 
 
 def _signal_fresh(r):
-    """4H signals are published only shortly after their bar closed, so the live entry is close to the backtest entry (next bar open)."""
+    """Accept an intrabar live signal only while its 4H candle is active; closed-bar signals keep the age gate."""
     lv=r.get("lv") or {}
     if lv.get("mode") not in ("dyn","swing"): return True
-    try: bar_end=int(r["bar_t"])+TF_MS.get(r.get("tf",SYS_TF),TF_MS["4h"])
+    try:
+        bar_start=int(r["bar_t"]); bar_end=bar_start+TF_MS.get(r.get("tf",SYS_TF),TF_MS["4h"])
+        now_ms=int(time.time()*1000)
+        if r.get("bar_forming"): return bar_start<=now_ms<bar_end
+        return 0<=now_ms-bar_end<=SIGNAL_MAX_AGE_MIN*60000
     except Exception: return True
-    return (time.time()*1000-bar_end)<=SIGNAL_MAX_AGE_MIN*60000
 
 def _post_block_reason(r,active=None):
     key=f"{r['sym']}:{r['tf']}:{r['bar_t']}"
@@ -4416,7 +4443,7 @@ async def run_autopost(bot):
     # Daily Futures momentum first: +10% gainers receive priority; -10% movers remain visible for SHORT setups.
     scan_syms,mover_change,mover_rows=await asyncio.to_thread(_autopost_scan_universe,500)
     log.info("run_autopost: Futures scan=%d | movers(+/-10%%)=%d | volume_floor=$%.0f",len(scan_syms),len(mover_rows),MIN_SIGNAL_VOL_USDT)
-    results=await asyncio.to_thread(scan_sync,scan_syms)
+    results=await asyncio.to_thread(scan_sync,scan_syms,include_forming=True)
     # Publish confirmed setups and C-grade forming alerts; C alerts are clearly marked as watch/higher-risk.
     cands=[r for r in results if (r.get("opportunity") or (ALLOW_C_POSTS and _sys_forming(r))) and _grade_ok(r["grade"])
            and r["sym"] not in WEAK_COINS and r["sym"] not in EXCLUDE_TICKERS and _publishable(r)]
@@ -4478,7 +4505,6 @@ async def autopost_loop(app):
             if RYMA_AUTOPOST: await run_autopost(app.bot)
         except asyncio.CancelledError: raise
         except Exception: log.exception("autopost")
-        await asyncio.sleep(60)
 
 def render_result_card(coin,tf,side,e,trade):
     kind=e["kind"]
@@ -4883,7 +4909,7 @@ def _v10_linear_swap_symbol(ex, base):
     candidates.sort(key=lambda m: (not bool(m.get("linear")), not bool(m.get("active", True))))
     return candidates[0]["symbol"]
 
-def _v10_fetch_ccxt_futures_long(exchange_id, base, tf, bars, options):
+def _v10_fetch_ccxt_futures_long(exchange_id, base, tf, bars, options, include_forming=False):
     ex = _v10_get_futures_exchange(exchange_id, options)
     symbol = _v10_linear_swap_symbol(ex, base)
     tfms = TF_MS[tf]
@@ -4911,13 +4937,14 @@ def _v10_fetch_ccxt_futures_long(exchange_id, base, tf, bars, options):
             since = newest + tfms
             if len(rows) >= bars or newest + tfms >= int(time.time() * 1000):
                 break
-    # Normalize duplicate timestamps and keep only completed candles.
+    # Normalize duplicate timestamps; live scanner may explicitly request the current forming candle.
     dedup = {r[0]: r for r in rows}
     now_ms = int(time.time() * 1000)
-    out = [dedup[k] for k in sorted(dedup) if k + tfms <= now_ms]
+    out = [dedup[k] for k in sorted(dedup)
+           if (k <= now_ms if include_forming else k + tfms <= now_ms)]
     return out[-bars:], f"{exchange_id}_linear_swap"
 
-def v10_futures_history(sym, tf, bars, preferred_source=None, minimum_override=None):
+def v10_futures_history(sym, tf, bars, preferred_source=None, minimum_override=None, include_forming=False):
     """Fetch only linear Futures; optionally pin the request to one venue."""
     errors = []
     minimum = max(1,int(minimum_override)) if minimum_override is not None else {"4h": 210, "1h": 205, "15m": 60}.get(tf, 60)
@@ -4936,7 +4963,7 @@ def v10_futures_history(sym, tf, bars, preferred_source=None, minimum_override=N
         exchanges.sort(key=lambda item: item[0] != preferred_label)
     for label, exchange_id, options in exchanges:
         try:
-            rows, _source = _v10_fetch_ccxt_futures_long(exchange_id, sym, tf, bars, options)
+            rows, _source = _v10_fetch_ccxt_futures_long(exchange_id, sym, tf, bars, options, include_forming=include_forming)
             if rows and len(rows) >= minimum:
                 log.info("V10 historical data %s %s from %s (%d bars)", sym, tf, label, len(rows))
                 return rows, f"{label}_linear_swap"
