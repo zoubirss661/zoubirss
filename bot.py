@@ -129,6 +129,12 @@ TOKENIZED_TRADFI = {
     "XAG","XPT","XCL","XNG","XEUR","XGBP","XJPY",
 }
 EXCLUDE_TICKERS |= TOKENIZED_TRADFI
+# Plain-name stock / ETF / commodity / private-company perps that venues list next to crypto.
+# Seen live in the logs (NVIDIA, TESLA, SPY, SILVER...). Not crypto: never scan or publish.
+TRADFI_PLAIN = {"NVIDIA","TESLA","APPLE","SPY","QQQ","SILVER","GOLD","SOXL","SOXS","SNDK",
+                "ANTHROPIC","OPENAI","SPACEX","SPCX","PLTR","HOOD","AVGO","MSFT","GOOGL","AMZN",
+                "NFLX","META","NVDA","TSLA","AAPL","MSTR","COIN","CRCL"}
+EXCLUDE_TICKERS |= TRADFI_PLAIN
 
 REFERRAL_LINKS = {
     "binance": ("Binance","https://www.binance.com/register?ref=WELCOMBAKC"),
@@ -298,6 +304,7 @@ DAILY_MIN_CHANGE=10.0; DAILY_MIN_VOLUME=50_000  # 24h movers: start monitoring f
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("ryma")
+logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
 # httpx يطبع رابط كل طلب وفيه التوكن كاملاً: نخفضه حتى لا يتسرب التوكن في الـlogs ولتقليل الضجيج
 for _n in ("httpx","httpcore","telegram.ext.Updater"): logging.getLogger(_n).setLevel(logging.WARNING)
 START_TS = time.time(); DAY = 86400
@@ -4230,7 +4237,7 @@ async def dispatch_signal(bot,res,admin_copy=True):
     """VIP publishes first; matching FREE copy is durably queued for 15 minutes later."""
     res=dict(res)
     tier=route_tier(res)
-    fresh,refresh_reason=_refresh_entry_for_publish(res)
+    fresh,refresh_reason=await asyncio.to_thread(_refresh_entry_for_publish,res)
     if not fresh:
         log.info("signal withheld before publish %s: %s",res.get("sym"),refresh_reason)
         return tier,[],False,res
@@ -4436,6 +4443,7 @@ def _autopost_scan_universe(limit=500):
         log.warning("daily Futures movers unavailable: %s",ex); mover_rows=[]
     mover_change={str(x["symbol"]).upper():float(x.get("change",0) or 0) for x in mover_rows}
     symbols=list(dict.fromkeys([str(x["symbol"]).upper() for x in mover_rows]+[str(x).upper() for x in base]))
+    symbols=[x for x in symbols if x not in EXCLUDE_TICKERS]
     return symbols[:max(1,int(limit))],mover_change,mover_rows
 
 async def run_autopost(bot):
@@ -4445,8 +4453,10 @@ async def run_autopost(bot):
     log.info("run_autopost: Futures scan=%d | movers(+/-10%%)=%d | volume_floor=$%.0f",len(scan_syms),len(mover_rows),MIN_SIGNAL_VOL_USDT)
     results=await asyncio.to_thread(scan_sync,scan_syms,include_forming=True)
     # Publish confirmed setups and C-grade forming alerts; C alerts are clearly marked as watch/higher-risk.
-    cands=[r for r in results if (r.get("opportunity") or (ALLOW_C_POSTS and _sys_forming(r))) and _grade_ok(r["grade"])
-           and r["sym"] not in WEAK_COINS and r["sym"] not in EXCLUDE_TICKERS and _publishable(r)]
+    def _pick():
+        return [r for r in results if (r.get("opportunity") or (ALLOW_C_POSTS and _sys_forming(r))) and _grade_ok(r["grade"])
+                and r["sym"] not in WEAK_COINS and r["sym"] not in EXCLUDE_TICKERS and _publishable(r)]
+    cands=await asyncio.to_thread(_pick)   # network checks (24h volume) must not block the event loop
     if len(active_signals())>=MAX_OPEN:
         log.warning(f"MAX_OPEN {len(active_signals())}/{MAX_OPEN}"); return dict(vip=0,free=0,total=0)
     def _priority(r):
@@ -4841,10 +4851,15 @@ def predictive_scan(symbols):
     out.sort(key=lambda x:x["score"],reverse=True)
     return out[:PREDICT_TOP_N]
 
+_NO_BINANCE = {}          # sym -> expiry: Binance says the symbol does not exist (-1121)
+_NO_DATA = {}             # (sym, tf) -> expiry: no venue returned enough bars
+NEG_BINANCE_SEC = 6 * 3600
+NEG_DATA_SEC = 3600       # shorter, so a network blip does not hide a valid coin for long
+
 def binance_futures_klines_long(sym, tf, bars):
     """Long Binance USD-M history. Returns normalized OHLCV rows or None."""
     interval = BINANCE_INTERVAL_MAP.get(tf)
-    if not interval or _binance_skip(): return None
+    if not interval or _binance_skip() or _NO_BINANCE.get(sym, 0) > time.time(): return None
     out, end = [], None
     try:
         while len(out) < bars:
@@ -4853,6 +4868,8 @@ def binance_futures_klines_long(sym, tf, bars):
             r = requests.get(f"{BINANCE_FAPI_BASE}/fapi/v1/klines", params=params, timeout=15)
             _binance_trip(r.status_code)
             if r.status_code != 200:
+                if r.status_code == 400 and "-1121" in r.text:
+                    _NO_BINANCE[sym] = time.time() + NEG_BINANCE_SEC
                 log.warning("V10 history Binance %s %s HTTP %s: %s", sym, tf, r.status_code, r.text[:180])
                 break
             data = r.json()
@@ -4946,6 +4963,8 @@ def _v10_fetch_ccxt_futures_long(exchange_id, base, tf, bars, options, include_f
 
 def v10_futures_history(sym, tf, bars, preferred_source=None, minimum_override=None, include_forming=False):
     """Fetch only linear Futures; optionally pin the request to one venue."""
+    if _NO_DATA.get((sym, tf), 0) > time.time():
+        raise NoData(f"{sym}: مُستبعد مؤقتاً لـ {tf} (لا بيانات متاحة)")
     errors = []
     minimum = max(1,int(minimum_override)) if minimum_override is not None else {"4h": 210, "1h": 205, "15m": 60}.get(tf, 60)
     preferred_source=normalize_futures_source(preferred_source) if preferred_source else None
@@ -4971,6 +4990,7 @@ def v10_futures_history(sym, tf, bars, preferred_source=None, minimum_override=N
         except Exception as ex:
             errors.append(f"{label}: {type(ex).__name__}: {str(ex)[:100]}")
             log.warning("V10 history fallback failed %s %s via %s: %s", sym, tf, label, str(ex)[:180])
+    _NO_DATA[(sym, tf)] = time.time() + NEG_DATA_SEC
     raise NoData(f"{sym}: لا توجد بيانات Futures كافية لـ {tf}. " + " | ".join(errors[:5]))
 
 def metrics(trs):
@@ -5618,7 +5638,7 @@ async def cmd_portfolio(update,ctx):
         await update.message.reply_text("محفظتك فارغة. استخدم زر (إضافة للمحفظة) في أي تحليل."); return
     msg="📊 <b>محفظتك الاستثمارية:</b>\n\n"; total_pnl=0
     for item in port:
-        p,_=live_price(item["sym"])
+        p,_=await asyncio.to_thread(live_price,item["sym"])
         if p:
             pnl=(p-item["entry"])*(item["amount"]/item["entry"]); total_pnl+=pnl
             emoji="🟢" if pnl>=0 else "🔴"
