@@ -84,7 +84,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.9.6-CLEAN · internal scanner only (TrendSpider removed) · /capbt: mechanical approximation of CAP rules, net of costs, 182-day holdout · 2026-12-14"
+BOT_VERSION = "Ryma Crypto RC8.9.6-FIX3 · live-forming-4H + Binance ban breaker + TradFi filter · internal scanner only · /capbt: mechanical approximation of CAP rules, net of costs, 182-day holdout · 2026-12-14"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -582,10 +582,17 @@ async def send_points_flash(msg_obj,pts,uid,bot_username=None):
 _BINANCE_OFF_UNTIL=[0.0]
 def _binance_skip():
     return time.time()<_BINANCE_OFF_UNTIL[0]
-def _binance_trip(code):
+def _binance_trip(code, body=""):
     if code in (403,451):
         _BINANCE_OFF_UNTIL[0]=time.time()+1800
         log.warning("Binance geo-blocked (HTTP %s): skipping Binance for 30 min",code)
+    elif code in (418,429):
+        until=time.time()+1800
+        m=re.search(r"banned until (\d{13})",str(body or ""))
+        if m: until=max(until,int(m.group(1))/1000.0)
+        _BINANCE_OFF_UNTIL[0]=max(_BINANCE_OFF_UNTIL[0],until)
+        log.warning("Binance rate-limit ban (HTTP %s): Binance paused until %s",code,
+                    dt.datetime.fromtimestamp(_BINANCE_OFF_UNTIL[0]).strftime("%Y-%m-%d %H:%M"))
 
 def binance_futures_klines(sym,tf,bars=500):
     interval=BINANCE_INTERVAL_MAP.get(tf)
@@ -1485,6 +1492,7 @@ def trend_universe(n=200):
     vol={}
     def add(base,qv):
         base=str(base).upper()
+        if base.endswith("STOCK") or base.startswith("CSOP") or base.endswith("ETF"): return
         if not re.fullmatch(r"[A-Z0-9]{2,12}",base) or base in TREND_SKIP or base in EXCLUDE_TICKERS or base in STABLES or re.search(r"(\d+[LS]|BULL|BEAR)$",base): return
         try:
             qv=float(qv or 0)
@@ -4860,13 +4868,16 @@ def binance_futures_klines_long(sym, tf, bars):
     """Long Binance USD-M history. Returns normalized OHLCV rows or None."""
     interval = BINANCE_INTERVAL_MAP.get(tf)
     if not interval or _binance_skip() or _NO_BINANCE.get(sym, 0) > time.time(): return None
+    if not _fut_symbol_known(sym):
+        _NO_BINANCE[sym] = time.time() + NEG_BINANCE_SEC
+        return None
     out, end = [], None
     try:
         while len(out) < bars:
             params = {"symbol": f"{sym}USDT", "interval": interval, "limit": 1500}
             if end is not None: params["endTime"] = end
             r = requests.get(f"{BINANCE_FAPI_BASE}/fapi/v1/klines", params=params, timeout=15)
-            _binance_trip(r.status_code)
+            _binance_trip(r.status_code, r.text)
             if r.status_code != 200:
                 if r.status_code == 400 and "-1121" in r.text:
                     _NO_BINANCE[sym] = time.time() + NEG_BINANCE_SEC
