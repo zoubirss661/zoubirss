@@ -32,6 +32,7 @@ except Exception:
 from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup,
                       BotCommand, LinkPreviewOptions, CopyTextButton)
 from telegram.constants import ParseMode
+from telegram.request import HTTPXRequest
 from telegram.ext import (ApplicationBuilder, CommandHandler, MessageHandler,
                           ContextTypes, filters, CallbackQueryHandler, TypeHandler)
 
@@ -84,7 +85,7 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.9.6-FIX3 · live-forming-4H + Binance ban breaker + TradFi filter · internal scanner only · /capbt: mechanical approximation of CAP rules, net of costs, 182-day holdout · 2026-12-14"
+BOT_VERSION = "Ryma Crypto RC8.9.6-FIX4 · Telegram connection pool + 150-coin scan · live-forming-4H + Binance ban breaker + TradFi filter · internal scanner only · /capbt: mechanical approximation of CAP rules, net of costs, 182-day holdout · 2026-12-14"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
@@ -4457,7 +4458,7 @@ def _autopost_scan_universe(limit=500):
 async def run_autopost(bot):
     log.info("run_autopost: بدء المسح")
     # Daily Futures momentum first: +10% gainers receive priority; -10% movers remain visible for SHORT setups.
-    scan_syms,mover_change,mover_rows=await asyncio.to_thread(_autopost_scan_universe,500)
+    scan_syms,mover_change,mover_rows=await asyncio.to_thread(_autopost_scan_universe,150)
     log.info("run_autopost: Futures scan=%d | movers(+/-10%%)=%d | volume_floor=$%.0f",len(scan_syms),len(mover_rows),MIN_SIGNAL_VOL_USDT)
     results=await asyncio.to_thread(scan_sync,scan_syms,include_forming=True)
     # Publish confirmed setups and C-grade forming alerts; C alerts are clearly marked as watch/higher-risk.
@@ -8258,7 +8259,10 @@ async def post_shutdown(app):
 def main():
     if not BOT_TOKEN: raise SystemExit("BOT_TOKEN not set")
     store.start_flusher()
-    app=(ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build())
+    app=(ApplicationBuilder().token(BOT_TOKEN)
+         .request(HTTPXRequest(connection_pool_size=16,connect_timeout=20,read_timeout=40,write_timeout=40,pool_timeout=30))
+         .get_updates_request(HTTPXRequest(connection_pool_size=2,connect_timeout=20,read_timeout=60,write_timeout=40,pool_timeout=30))
+         .post_init(post_init).post_shutdown(post_shutdown).build())
     handlers=[
         ("version",cmd_version),("start",cmd_start),("help",cmd_help),("myid",cmd_myid),("vip",cmd_vip),
         ("menu",cmd_menu),("daily",cmd_daily),("cross",cmd_cross),("predict",cmd_predict),
