@@ -1,4 +1,4 @@
-import os, io, re, json, time, asyncio, logging, threading, functools, hashlib, copy
+import os, io, re, json, time, asyncio, logging, threading, functools, hashlib, hmac, copy
 import datetime as dt
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np, pandas as pd, requests, ccxt, matplotlib
@@ -32,9 +32,12 @@ except Exception:
 from telegram import (Update, InlineKeyboardButton, InlineKeyboardMarkup,
                       BotCommand, LinkPreviewOptions, CopyTextButton)
 from telegram.constants import ParseMode
-from telegram.request import HTTPXRequest
 from telegram.ext import (ApplicationBuilder, CommandHandler, MessageHandler,
                           ContextTypes, filters, CallbackQueryHandler, TypeHandler)
+try:
+    from aiohttp import web as _aiohttp_web
+except Exception:
+    _aiohttp_web = None
 
 def _e(k, d=""): return (os.getenv(k, d) or d).strip()
 def _int(k, d=0):
@@ -85,10 +88,17 @@ RYMA_AI_DECISION_CACHE_TTL = max(300, _int("RYMA_AI_DECISION_CACHE_TTL", 21600))
 RYMA_CVD_TRADES = max(100, min(1000, _int("RYMA_CVD_TRADES", 500)))
 MAINTENANCE = _e("MAINTENANCE", "0") == "1"
 BRAND = "💎 Ryma Crypto 💎"
-BOT_VERSION = "Ryma Crypto RC8.9.6-FIX4 · Telegram connection pool + 150-coin scan · live-forming-4H + Binance ban breaker + TradFi filter · internal scanner only · /capbt: mechanical approximation of CAP rules, net of costs, 182-day holdout · 2026-12-14"
+BOT_VERSION = "Ryma Crypto RC8.8.3 · Gate ccxt id fix, Bybit removed (geo-blocked), Binance circuit breaker · 2026-12-12"
 # PRINCIPLE: alerts & analysis only — never places exchange orders
 CYCLE_RADAR = 900
 WHALE_MIN_USD = 500000
+
+# Optional TrendSpider -> Ryma webhook bridge. Disabled until Railway variables are set.
+TRENDSPIDER_ENABLED = _e("TRENDSPIDER_ENABLED", "0") == "1"
+TRENDSPIDER_SECRET = _e("TRENDSPIDER_SECRET")
+TRENDSPIDER_PORT = max(1, min(65535, _int("PORT", _int("TRENDSPIDER_PORT", 8080))))
+TRENDSPIDER_MAX_SKEW_SEC = max(30, min(1800, _int("TRENDSPIDER_MAX_SKEW_SEC", 300)))
+TRENDSPIDER_QUEUE_MAX = max(10, min(1000, _int("TRENDSPIDER_QUEUE_MAX", 100)))
 
 RISK_WARNING_AR = "⚠️ <i>التداول ينطوي على مخاطر عالية. البوت للتنبيه والتحليل فقط ولا ينفّذ صفقات. ليست نصيحة مالية.</i>"
 RISK_WARNING_EN = "⚠️ <i>Trading involves high risk. This bot is alerts/analysis only and does not execute trades. Not financial advice.</i>"
@@ -130,12 +140,6 @@ TOKENIZED_TRADFI = {
     "XAG","XPT","XCL","XNG","XEUR","XGBP","XJPY",
 }
 EXCLUDE_TICKERS |= TOKENIZED_TRADFI
-# Plain-name stock / ETF / commodity / private-company perps that venues list next to crypto.
-# Seen live in the logs (NVIDIA, TESLA, SPY, SILVER...). Not crypto: never scan or publish.
-TRADFI_PLAIN = {"NVIDIA","TESLA","APPLE","SPY","QQQ","SILVER","GOLD","SOXL","SOXS","SNDK",
-                "ANTHROPIC","OPENAI","SPACEX","SPCX","PLTR","HOOD","AVGO","MSFT","GOOGL","AMZN",
-                "NFLX","META","NVDA","TSLA","AAPL","MSTR","COIN","CRCL"}
-EXCLUDE_TICKERS |= TRADFI_PLAIN
 
 REFERRAL_LINKS = {
     "binance": ("Binance","https://www.binance.com/register?ref=WELCOMBAKC"),
@@ -210,7 +214,7 @@ ALPHA_MAJORS_EXCLUDE = {"BTC","ETH","BNB","SOL","XRP","ADA","DOGE","AVAX","LINK"
 TRIAL_DAYS = 7
 VIP_FORCE_DAY = 12 
 FEE, SLIP = 0.0008, 0.0005
-TF_MS = {"15m":900_000,"30m":1_800_000,"1h":3_600_000,"2h":7_200_000,"4h":14_400_000,"1d":86_400_000}
+TF_MS = {"15m":900_000,"30m":1_800_000,"1h":3_600_000,"4h":14_400_000,"1d":86_400_000}
 CANDLE_TTL, PRICE_TTL = 180, 10  # live trade events need a fresh quote on each tracker pass
 MIN_BARS = 215; CHART_BARS = 90; SCAN_WORKERS = 4; MAX_OPEN = 100
 VIP_POSTS_PER_CYCLE=3; FREE_POSTS_PER_CYCLE=5; FREE_MAX_PER_DAY=16; VIP_MAX_PER_DAY=12  # owner targets: FREE 10-16 / VIP 7-12 per day (caps; minimums are reached only by real setups)
@@ -225,7 +229,7 @@ ALLOW_TREND_MODE=False  # keep unlimited multi-week trend mode OFF; daily trend 
 MIN_SIGNAL_VOL_USDT=50_000.0  # minimum 24h USDT-M Futures quote volume requested by owner
 ALLOW_DEGRADED_SOURCE=os.getenv("ALLOW_DEGRADED_SOURCE","1").strip().lower() in ("1","true","yes")  # owner-approved: linear-Futures fallback venues (OKX/Bybit/...) are used when Binance is blocked; spot candles are never used for signals
 DRIFT_AGAINST_ATR=0.8; DRIFT_CHASE_ATR=1.1                        # price vs signal-bar close, in 4H ATR: moved against us / already ran in our direction (relaxed: fewer valid signals were being cancelled by small drift)
-SIGNAL_MAX_AGE_MIN=240  # fallback validity window for closed-bar alerts; intrabar alerts expire when their 4H candle ends
+SIGNAL_MAX_AGE_MIN=12  # publish only shortly after the 4H signal bar closes; stale entries are rejected
 
 # ===== Ryma v10: single source of truth (live signals, radars, tracking and /bt all read THESE numbers) =====
 V10_RR=(1.0,1.7,2.6,3.8); V10_FRACS=(0.35,0.30,0.20,0.15)      # targets in R and the share closed at each
@@ -282,7 +286,7 @@ FREE_TP_COUNT=2; VIP_TP_COUNT=4                                  # FREE gets 2 t
 VIP_B_PER_DAY=_int("VIP_B_PER_DAY",4); VIP_B_MIN_SCORE=_int("VIP_B_MIN_SCORE",7)   # best B setups are ALSO sent to VIP (4 targets)
 VIP_RESULTS_IN_FREE=_e("VIP_RESULTS_IN_FREE","1")=="1"         # mirror VIP results (wins AND losses) into FREE as teasers
 VIP_CHART_MODE=_e("VIP_CHART_MODE","pattern").lower()           # pattern = chart only for A trades / when a pattern is detected
-RYMA_AUTOPOST=True   # the internal scanner is the only signal engine
+RYMA_AUTOPOST=not TRENDSPIDER_ENABLED   # one switch only: TRENDSPIDER_ENABLED=1 -> TrendSpider alone; 0 -> internal scanner alone (no separate override, so the two engines can never run together)
 SHORT_FREE_LOOP=_e("SHORT_FREE_LOOP","0")=="1"                  # legacy RSI-only short list for FREE: off by default
 BT_MAX_DECISIONS=max(200,min(50000,_int("BT_MAX_DECISIONS",20000)))
 SHADOW_MAX_OPEN=60
@@ -305,7 +309,6 @@ DAILY_MIN_CHANGE=10.0; DAILY_MIN_VOLUME=50_000  # 24h movers: start monitoring f
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("ryma")
-logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
 # httpx يطبع رابط كل طلب وفيه التوكن كاملاً: نخفضه حتى لا يتسرب التوكن في الـlogs ولتقليل الضجيج
 for _n in ("httpx","httpcore","telegram.ext.Updater"): logging.getLogger(_n).setLevel(logging.WARNING)
 START_TS = time.time(); DAY = 86400
@@ -583,17 +586,10 @@ async def send_points_flash(msg_obj,pts,uid,bot_username=None):
 _BINANCE_OFF_UNTIL=[0.0]
 def _binance_skip():
     return time.time()<_BINANCE_OFF_UNTIL[0]
-def _binance_trip(code, body=""):
+def _binance_trip(code):
     if code in (403,451):
         _BINANCE_OFF_UNTIL[0]=time.time()+1800
         log.warning("Binance geo-blocked (HTTP %s): skipping Binance for 30 min",code)
-    elif code in (418,429):
-        until=time.time()+1800
-        m=re.search(r"banned until (\d{13})",str(body or ""))
-        if m: until=max(until,int(m.group(1))/1000.0)
-        _BINANCE_OFF_UNTIL[0]=max(_BINANCE_OFF_UNTIL[0],until)
-        log.warning("Binance rate-limit ban (HTTP %s): Binance paused until %s",code,
-                    dt.datetime.fromtimestamp(_BINANCE_OFF_UNTIL[0]).strftime("%Y-%m-%d %H:%M"))
 
 def binance_futures_klines(sym,tf,bars=500):
     interval=BINANCE_INTERVAL_MAP.get(tf)
@@ -711,17 +707,13 @@ def default_tf(sym): return "4h"
 def ryma_timeframes(sym):
     return ("4h", "1h", "15m")   # the engine always uses this stack, for every coin
 
-def _rows_to_df(rows,tf,bars,include_forming=False):
+def _rows_to_df(rows,tf,bars):
     cols=["t","open","high","low","close","volume"]
     if not rows: return pd.DataFrame(columns=cols)
     df=pd.DataFrame(rows,columns=cols).dropna()
     df=df.drop_duplicates("t").sort_values("t").reset_index(drop=True)
     df["t"]=df["t"].astype("int64")
-    now_ms=int(time.time()*1000)
-    if include_forming:
-        df=df[df["t"]<=now_ms]
-    else:
-        df=df[df["t"]+TF_MS[tf]<=now_ms]
+    df=df[df["t"]+TF_MS[tf]<=int(time.time()*1000)]
     return df.tail(bars).reset_index(drop=True)
 
 def _fetch_exchange(name,sym,tf,bars):
@@ -761,9 +753,9 @@ def normalize_futures_source(source):
     if s.endswith("_linear_swap"): return s
     return "binance_fut"
 
-def get_candles(sym,tf,bars=450,ttl=CANDLE_TTL,min_bars=MIN_BARS,binance_only=False,preferred_source=None,include_forming=False):
+def get_candles(sym,tf,bars=450,ttl=CANDLE_TTL,min_bars=MIN_BARS,binance_only=False,preferred_source=None):
     preferred_source=normalize_futures_source(preferred_source) if preferred_source else None
-    key=(sym,tf,bars,min_bars,binance_only,preferred_source,True) if include_forming else (sym,tf,bars,min_bars,binance_only,preferred_source)
+    key=(sym,tf,bars,min_bars,binance_only,preferred_source)
     if len(_candle_cache)>400: _candle_cache.clear()
     hit=_candle_cache.get(key)
     if hit and time.time()-hit[0]<ttl: return hit[1]
@@ -772,7 +764,7 @@ def get_candles(sym,tf,bars=450,ttl=CANDLE_TTL,min_bars=MIN_BARS,binance_only=Fa
         try:
             rows=binance_futures_klines(sym,tf,bars)
             if rows and len(rows)>=min_bars:
-                df=_rows_to_df(rows,tf,bars,include_forming=include_forming)
+                df=_rows_to_df(rows,tf,bars)
                 if len(df)>=min_bars and df["close"].min()>0 and df["high"].max()>0:
                     df.attrs.update(source="binance_fut",degraded=False,market_type="future")
                     _candle_cache[key]=(time.time(),df); return df
@@ -780,9 +772,9 @@ def get_candles(sym,tf,bars=450,ttl=CANDLE_TTL,min_bars=MIN_BARS,binance_only=Fa
     # For a tracked trade, pin every candle request to the same Futures venue used for its entry.
     if not binance_only:
         try:
-            rows, futures_source = v10_futures_history(sym,tf,bars,preferred_source=preferred_source,minimum_override=min_bars,include_forming=include_forming)
+            rows, futures_source = v10_futures_history(sym,tf,bars,preferred_source=preferred_source,minimum_override=min_bars)
             if rows and len(rows)>=min_bars:
-                df=_rows_to_df(rows,tf,bars,include_forming=include_forming)
+                df=_rows_to_df(rows,tf,bars)
                 if len(df)>=min_bars and df["close"].min()>0 and df["high"].max()>0:
                     df.attrs.update(source=futures_source,degraded=(futures_source not in ("binance_fut","binance_usdm")),
                                     market_type="future")
@@ -1493,7 +1485,6 @@ def trend_universe(n=200):
     vol={}
     def add(base,qv):
         base=str(base).upper()
-        if base.endswith("STOCK") or base.startswith("CSOP") or base.endswith("ETF"): return
         if not re.fullmatch(r"[A-Z0-9]{2,12}",base) or base in TREND_SKIP or base in EXCLUDE_TICKERS or base in STABLES or re.search(r"(\d+[LS]|BULL|BEAR)$",base): return
         try:
             qv=float(qv or 0)
@@ -1842,7 +1833,6 @@ def fib_levels(df,lookback=SR_LOOKBACK):
     except Exception: return []
 
 _analysis_cache={}
-_analysis_live_cache={}
 _ai_decision_cache={}
 _ai_http_session=requests.Session()
 _ai_api_lock=threading.Lock()
@@ -2271,11 +2261,9 @@ def sys_decision(sym,d4,price=None,params=None,d1h=None):
     if too_wide: opp=False; grade="C"        # abstain: volatility too high for a realistic 2.5%-12% target band
     reasons=[f"النظام: {cfg['name']} ({'LONG' if side==1 else 'SHORT'}) على 4H"]+[f"{'✅' if v else '❌'} {n}" for n,v in conds[side]]
     warnings=[]
-    bar_forming=bool(int(d4["t"].iloc[-1])+TF_MS[SYS_TF]>int(time.time()*1000))
     if too_wide: warnings.append(f"تقلب مرتفع جداً: الوقف سيكون {lv['stop_pct']}% (> {DYN_MAX_STOP_PCT:g}%) — لا إشارة")
     if not opp:
-        candle_state="الحالية قيد التشكّل" if int(d4["t"].iloc[-1])+TF_MS[SYS_TF]>int(time.time()*1000) else "الأخيرة المغلقة"
-        warnings.append(f"ليست فرصة مؤكدة (درجة C): شروط النظام غير مكتملة على شمعة 4H {candle_state} — قراءة مراقبة فقط")
+        warnings.append("ليست فرصة مؤكدة (درجة C): شروط النظام غير مكتملة على آخر شمعة 4H مغلقة — قراءة رادار للمراقبة فقط")
         if side_lean:
             warnings.append("⚠️ حتى اتجاه LONG/SHORT هنا تقديري وغير حاسم (الفرق بين الجهتين بسيط) — لا تُفتح صفقة فعلية بناءً عليه وحده")
         if side==1 and np.isfinite(info["dch20"]) and info["close"]>0:
@@ -2297,7 +2285,7 @@ def sys_decision(sym,d4,price=None,params=None,d1h=None):
                        "long_met":nmet[1],"short_met":nmet[-1]},
             "conds":{s:[(n,bool(v)) for n,v in conds[s]] for s in (1,-1)},
             "atr":atr,"lv":lv,"forced":not opp,"strategy":f"Ryma {cfg['name']}","entry_ok":entry_ok,"entry_drift_atr":round(float(drift),2),
-            "bar_t":int(d4["t"].iloc[-1]),"bar_forming":bar_forming,"signal_close":info["close"],
+            "bar_t":int(d4["t"].iloc[-1]),"signal_close":info["close"],
             "confidence":None,"confidence_type":"not_calibrated",
             "setup":cfg["name"],"invalidation":"ضرب وقف الخسارة"}
 
@@ -2315,11 +2303,11 @@ def v10_levels(price,side,atr,atr_1h=None,params=None):
     return sys_levels(price,side,atr,None)
 
 
-def analyze(sym,include_forming=False):
-    """Live analysis can include the forming 4H candle only when explicitly requested by autopost."""
+def analyze(sym):
+    """Live analysis = the SYS system evaluated on the last CLOSED 4H futures candle (exactly what /bt replays)."""
     tf=SYS_TF
     _minb=SYS_MIN_BARS_TREND if sys_params().get("mode") in ("trend","ladder") else SYS_MIN_BARS
-    df_raw=get_candles(sym,tf,SYS_FETCH_BARS,ttl=(30 if include_forming else 180),min_bars=_minb,include_forming=include_forming)
+    df_raw=get_candles(sym,tf,SYS_FETCH_BARS,ttl=180,min_bars=_minb)
     source=df_raw.attrs.get("source","unknown")
     def _futures_venue(src):
         if src in ("binance_fut","binance_usdm"): return "binance"
@@ -2329,12 +2317,9 @@ def analyze(sym,include_forming=False):
         raise NoData(f"{sym}: Futures candles unavailable ({source}); signal withheld")
     degraded=_futures_venue(source)!="binance"
     now_ms=int(time.time()*1000)
-    # Live autopost evaluates the current, still-forming 4H Futures candle.
-    # Historical/backtest callers keep include_forming=False and remain close-only.
-    df_raw=df_raw[df_raw["t"]<=now_ms].reset_index(drop=True)
+    df_raw=df_raw[df_raw["t"]+TF_MS[tf]<=now_ms].reset_index(drop=True)
     if len(df_raw)<_minb: raise NoData(f"{sym}: شموع 4H غير كافية ({len(df_raw)}/{_minb})")
     bar_t=int(df_raw["t"].iloc[-1])
-    bar_forming=bool(bar_t+TF_MS[tf]>now_ms)
     if now_ms-(bar_t+TF_MS[tf])>2*TF_MS[tf]: raise NoData(f"{sym}: بيانات 4H قديمة (آخر شمعة مغلقة قبل أكثر من 8 ساعات)؛ لا إشارة")
     price=0.0
     try:
@@ -2395,7 +2380,7 @@ def analyze(sym,include_forming=False):
       opportunity=opp,ok=int(decision["factors"].get("conds_met",0)),total=int(decision["factors"].get("conds_total",4)),wait=False,forced=not opp,wait_reasons=warnings,
       reasons=decision.get("reasons",[]),warnings=list(dict.fromkeys(warnings)),score=decision.get("score",0),
       confidence=None,confidence_type="not_calibrated",watch=None,trends={"1d":bias_d,"4h":0,"1h":0},
-      lv=lv,price=price,degraded=degraded,source=source,entry_ok=bool(decision.get("entry_ok",True)),entry_drift_atr=decision.get("entry_drift_atr"),bar_t=int(decision.get("bar_t") or bar_t),bar_forming=bool(decision.get("bar_forming",bar_forming)),bar_t_1h=bar_t,
+      lv=lv,price=price,degraded=degraded,source=source,entry_ok=bool(decision.get("entry_ok",True)),entry_drift_atr=decision.get("entry_drift_atr"),bar_t=int(decision.get("bar_t") or bar_t),bar_t_1h=bar_t,
       rsi=float(df.iloc[-1]["rsi"]) if pd.notna(df.iloc[-1]["rsi"]) else 50.0,
       macd=float(df.iloc[-1]["macd"]) if pd.notna(df.iloc[-1]["macd"]) else 0.0,
       candle=candle,trend=trend,trend_d=("down" if bias_d==-1 else ("up" if bias_d==1 else "range")),
@@ -2404,17 +2389,15 @@ def analyze(sym,include_forming=False):
       ai_context=ai_context,ai_model=RYMA_AI_MODEL,invalidation=decision.get("invalidation",""))
 
 
-def get_analysis(sym,force=False,include_forming=False):
-    cache=_analysis_live_cache if include_forming else _analysis_cache
-    if len(cache)>300: cache.clear()
-    hit=cache.get(sym)
-    ttl=20 if include_forming else 45
-    if hit and not force and time.time()-hit[0]<ttl: return hit[1]
-    res=analyze(sym,include_forming=include_forming); cache[sym]=(time.time(),res); return res
+def get_analysis(sym,force=False):
+    if len(_analysis_cache)>300: _analysis_cache.clear()
+    hit=_analysis_cache.get(sym)
+    if hit and not force and time.time()-hit[0]<45: return hit[1]
+    res=analyze(sym); _analysis_cache[sym]=(time.time(),res); return res
 
-def scan_sync(symbols,workers=SCAN_WORKERS,include_forming=False):
+def scan_sync(symbols,workers=SCAN_WORKERS):
     def one(s):
-        try: return get_analysis(s,include_forming=include_forming)
+        try: return get_analysis(s)
         except Exception: return None
     with ThreadPoolExecutor(workers) as ex:
         return [r for r in ex.map(one,symbols) if r]
@@ -3688,13 +3671,13 @@ def caption_core(res,tier="free",lang="ar"):
             "📊 Confidence: not calibrated (rule-based grade only)",""]
         lines+=sys_info_lines(lv,"en")+sys_ref_lines(lv,4,"en")
 
+        if res.get("trendspider_alert"):
+            lines.append("🔔 Trigger: TrendSpider · levels validated/calculated by Ryma")
         pats=res.get("patterns",[])
         if pats:
             lines.append("")
             pat_names=" | ".join(f"{p['name']}{'[' + p.get('tf','').upper() + ']' if p.get('tf') else ''}" for p in pats[:2])
             lines.append(f"🕯 Pattern: {pat_names}")
-        if res.get("bar_forming"):
-            lines+=["","⚠️ <b>Live 4H candle:</b> this signal formed before candle close and may change."]
         if grade=="C": lines+=["","👁 <b>Watch setup:</b> enter only after breakout/breakdown is confirmed"]
         if res.get("forced") or grade == "C":
             lines += ["",
@@ -3733,14 +3716,14 @@ def caption_core(res,tier="free",lang="ar"):
         f"⏱ الإطار: 4س · النظام: {lv.get('system','SYS')} | أقصى مدة: {sys_hold_txt()}",
         "📊 الثقة الرقمية غير معايرة؛ الدرجة تقييم قواعدي فقط",""]
     lines+=sys_info_lines(lv)+sys_ref_lines(lv,4)
+    if res.get("trendspider_alert"):
+        lines.append("🔔 المحفّز: TrendSpider · المستويات يتحقق منها/يحسبها Ryma")
     
     pats=res.get("patterns",[])
     if pats:
         lines.append("")
         pat_names=" | ".join(f"{p['name']}{'[' + p.get('tf','').upper() + ']' if p.get('tf') else ''}" for p in pats[:2])
         lines.append(f"🕯 النموذج: {pat_names}")
-    if res.get("bar_forming"):
-        lines+=["","⚠️ <b>تنبيه:</b> هذه إشارة أثناء تشكّل شمعة 4 ساعات وقد تتغير قبل إغلاقها."]
     if grade=="C": lines+=["","👁 <b>صفقة مراقبة:</b> ادخل فقط بعد تأكيد الاختراق أو الكسر"]
     if res.get("forced") or grade == "C":
         lines += ["",
@@ -3922,7 +3905,7 @@ def track_signal(res,shadow=False):
     p=new_trade(res["sym"],tf,res["side"],res["lv"],res["bar_t"],res["grade"],"RADAR" if shadow else res["setup"],
                 size_pct=sz,shadow=shadow)
     p["source"]=normalize_futures_source(res.get("source","binance_fut"))
-    p["tier"]=res.get("tier","both"); p["trigger"]="Ryma"
+    p["tier"]=res.get("tier","both"); p["trigger"]="TrendSpider" if res.get("trendspider_alert") else "Ryma"
     with store.lock: store.data["signals"].append(p); store.save("signals")
     return p
 
@@ -3998,6 +3981,17 @@ def route_tier(res):
         if VIP_CHANNEL_ID and day_counter("vip_b")<VIP_B_PER_DAY and float(res.get("score",0))>=VIP_B_MIN_SCORE: return "both"
     return "free"
 
+def _ts_lines(res):
+    ta=res.get("trendspider_alert")
+    if not ta: return []
+    nm=str(ta.get("strategy") or "").strip()
+    out=["🔔 المحفّز: TrendSpider"+(f" · {nm}" if nm else "")]
+    conf={"full":"✅ تأكيد Ryma: نظام SYS على 4H يؤكد الإشارة",
+          "partial":"🟡 تأكيد Ryma: جزئي — الاتجاه متوافق والمحفّز من TrendSpider",
+          "none":"⚪ تأكيد Ryma: بدون — إشارة TrendSpider منفردة، خفّض الحجم"}.get(res.get("ts_confirm"))
+    if conf: out.append(conf)
+    return out
+
 def _signal_caption(res, tier="vip"):
     lv=res["lv"]; sym=res["sym"]; side=res["side"]
     word="LONG" if side==1 else "SHORT"
@@ -4010,8 +4004,6 @@ def _signal_caption(res, tier="vip"):
     lines.append(f"🛑 Stop Loss: <code>{fmt(lv['sl'])}</code>")
     if tier=="free" and res.get("free_mirror"):
         lines += ["", "🔁 نسخة مجانية من إشارة VIP"]
-    if res.get("bar_forming"):
-        lines += ["", "⚠️ تنبيه: هذه إشارة أثناء تشكّل شمعة 4 ساعات وقد تتغير قبل إغلاقها."]
     lines += ["", RISK_WARNING_AR]
     return "\n".join(lines)
 
@@ -4093,7 +4085,7 @@ async def _announce_event(bot,coin,tf,side,e,R,trade):
                 except Exception as ex: log.warning("FREE trade update: %s",str(ex)[:100])
 
 # One process-wide, symbol-level publication reservation. Prevents LONG/SHORT races
-# when the autoposter or an admin command try to publish together.
+# when the autoposter, TrendSpider worker, or an admin command try to publish together.
 _PUBLISH_RESERVATION_LOCK = threading.RLock()
 _PUBLISHING_SYMBOLS = set()
 
@@ -4188,6 +4180,8 @@ async def free_mirror_loop(app):
 def _refresh_entry_for_publish(res):
     """Refresh the actual Futures quote immediately before posting; rebuild entry/SL/TP from that quote.
     Reject stale signals and entries that have already chased too far from the closed signal candle."""
+    if res.get("trendspider_alert"):
+        return True, None
     try:
         lv=dict(res.get("lv") or {})
         sym=str(res.get("sym") or "").upper()
@@ -4195,16 +4189,10 @@ def _refresh_entry_for_publish(res):
         tf=str(res.get("tf") or SYS_TF)
         if not sym or side not in (-1,1) or not lv:
             return False, "بيانات الدخول غير مكتملة"
-        bar_start=int(res.get("bar_t") or 0)
-        bar_end=bar_start+TF_MS.get(tf,TF_MS["4h"])
-        now_ms=int(time.time()*1000)
-        if res.get("bar_forming"):
-            if not (bar_start<=now_ms<bar_end):
-                return False, "انتهت الشمعة التي تكوّنت عليها الإشارة؛ يلزم تقييم الشمعة الجديدة"
-        else:
-            age_min=(now_ms-bar_end)/60000.0
-            if age_min<0 or age_min>SIGNAL_MAX_AGE_MIN:
-                return False, f"الإشارة قديمة ({age_min:.1f} دقيقة بعد إغلاق الشمعة)"
+        bar_end=int(res.get("bar_t") or 0)+TF_MS.get(tf,TF_MS["4h"])
+        age_min=(time.time()*1000-bar_end)/60000.0
+        if age_min<0 or age_min>SIGNAL_MAX_AGE_MIN:
+            return False, f"الإشارة قديمة ({age_min:.1f} دقيقة بعد إغلاق الشمعة)"
         source=normalize_futures_source(res.get("source","binance_fut"))
         price,actual_source=live_price(sym,source)
         if not price or not np.isfinite(price) or price<=0:
@@ -4246,7 +4234,7 @@ async def dispatch_signal(bot,res,admin_copy=True):
     """VIP publishes first; matching FREE copy is durably queued for 15 minutes later."""
     res=dict(res)
     tier=route_tier(res)
-    fresh,refresh_reason=await asyncio.to_thread(_refresh_entry_for_publish,res)
+    fresh,refresh_reason=_refresh_entry_for_publish(res)
     if not fresh:
         log.info("signal withheld before publish %s: %s",res.get("sym"),refresh_reason)
         return tier,[],False,res
@@ -4288,6 +4276,33 @@ async def dispatch_signal(bot,res,admin_copy=True):
     finally:
         _release_symbol_publication(res)
 
+def _trendspider_signal(alert):
+    """TrendSpider decides direction and timing. Ryma contributes the price, ATR-based levels and a confluence grade:
+    A/B = the SYS system for that side confirms on 4H (full) · B/C = direction agrees but SYS conditions incomplete (partial) · C = SYS neutral/against (none).
+    A confirmed Ryma opportunity in the OPPOSITE direction vetoes the alert."""
+    sym=alert["symbol"]; side=int(alert["side"])
+    if sym in WEAK_COINS or sym in EXCLUDE_TICKERS: return None
+    base=get_analysis(sym,True)
+    if not base or not base.get("lv") or base.get("wait"):
+        log.info("TrendSpider alert skipped: no usable Ryma analysis for %s",sym); return None
+    agree=int(base.get("side",0))==side
+    if not agree and base.get("opportunity"):
+        log.info("TrendSpider alert vetoed: Ryma has a confirmed opposite opportunity on %s",sym); return None
+    price=float(base["price"]); atr=float(base["lv"].get("atr") or 0.0)
+    if price<=0: return None
+    lv=base["lv"] if agree else sys_levels(price,side,atr if atr>0 else None)
+    if agree and base.get("opportunity"):
+        grade=base.get("grade","B"); grade=grade if grade in ("A+","A","B") else "B"; confirm="full"
+    elif agree:
+        grade="B" if float(base.get("score",0))>=7 else "C"; confirm="partial"
+    else:
+        grade="C"; confirm="none"
+    res=dict(base)
+    res.update(side=side,lv=lv,grade=grade,rank={"A+":2,"A":2,"B":1,"C":0}[grade],opportunity=True,forced=False,
+               setup="TS",strategy="TrendSpider",ts_confirm=confirm,
+               trendspider_alert={"id":alert["id"],"timestamp":alert["timestamp"],"strategy":alert.get("strategy","")})
+    return res
+
 def build_market_summary(symbols):
     now_ts=dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     lines=["📊 تنبيهات السوق",f"🕐 {now_ts}","━━━━━━━━━━━━━━━━",""]
@@ -4319,15 +4334,12 @@ _vip_day={"d":"","n":0}
 
 
 def _signal_fresh(r):
-    """Accept an intrabar live signal only while its 4H candle is active; closed-bar signals keep the age gate."""
+    """4H signals are published only shortly after their bar closed, so the live entry is close to the backtest entry (next bar open)."""
     lv=r.get("lv") or {}
-    if lv.get("mode") not in ("dyn","swing"): return True
-    try:
-        bar_start=int(r["bar_t"]); bar_end=bar_start+TF_MS.get(r.get("tf",SYS_TF),TF_MS["4h"])
-        now_ms=int(time.time()*1000)
-        if r.get("bar_forming"): return bar_start<=now_ms<bar_end
-        return 0<=now_ms-bar_end<=SIGNAL_MAX_AGE_MIN*60000
+    if r.get("trendspider_alert") or lv.get("mode") not in ("dyn","swing"): return True
+    try: bar_end=int(r["bar_t"])+TF_MS.get(r.get("tf",SYS_TF),TF_MS["4h"])
     except Exception: return True
+    return (time.time()*1000-bar_end)<=SIGNAL_MAX_AGE_MIN*60000
 
 def _post_block_reason(r,active=None):
     key=f"{r['sym']}:{r['tf']}:{r['bar_t']}"
@@ -4452,20 +4464,17 @@ def _autopost_scan_universe(limit=500):
         log.warning("daily Futures movers unavailable: %s",ex); mover_rows=[]
     mover_change={str(x["symbol"]).upper():float(x.get("change",0) or 0) for x in mover_rows}
     symbols=list(dict.fromkeys([str(x["symbol"]).upper() for x in mover_rows]+[str(x).upper() for x in base]))
-    symbols=[x for x in symbols if x not in EXCLUDE_TICKERS]
     return symbols[:max(1,int(limit))],mover_change,mover_rows
 
 async def run_autopost(bot):
     log.info("run_autopost: بدء المسح")
     # Daily Futures momentum first: +10% gainers receive priority; -10% movers remain visible for SHORT setups.
-    scan_syms,mover_change,mover_rows=await asyncio.to_thread(_autopost_scan_universe,150)
+    scan_syms,mover_change,mover_rows=await asyncio.to_thread(_autopost_scan_universe,500)
     log.info("run_autopost: Futures scan=%d | movers(+/-10%%)=%d | volume_floor=$%.0f",len(scan_syms),len(mover_rows),MIN_SIGNAL_VOL_USDT)
-    results=await asyncio.to_thread(scan_sync,scan_syms,include_forming=True)
+    results=await asyncio.to_thread(scan_sync,scan_syms)
     # Publish confirmed setups and C-grade forming alerts; C alerts are clearly marked as watch/higher-risk.
-    def _pick():
-        return [r for r in results if (r.get("opportunity") or (ALLOW_C_POSTS and _sys_forming(r))) and _grade_ok(r["grade"])
-                and r["sym"] not in WEAK_COINS and r["sym"] not in EXCLUDE_TICKERS and _publishable(r)]
-    cands=await asyncio.to_thread(_pick)   # network checks (24h volume) must not block the event loop
+    cands=[r for r in results if (r.get("opportunity") or (ALLOW_C_POSTS and _sys_forming(r))) and _grade_ok(r["grade"])
+           and r["sym"] not in WEAK_COINS and r["sym"] not in EXCLUDE_TICKERS and _publishable(r)]
     if len(active_signals())>=MAX_OPEN:
         log.warning(f"MAX_OPEN {len(active_signals())}/{MAX_OPEN}"); return dict(vip=0,free=0,total=0)
     def _priority(r):
@@ -4524,6 +4533,7 @@ async def autopost_loop(app):
             if RYMA_AUTOPOST: await run_autopost(app.bot)
         except asyncio.CancelledError: raise
         except Exception: log.exception("autopost")
+        await asyncio.sleep(60)
 
 def render_result_card(coin,tf,side,e,trade):
     kind=e["kind"]
@@ -4860,28 +4870,18 @@ def predictive_scan(symbols):
     out.sort(key=lambda x:x["score"],reverse=True)
     return out[:PREDICT_TOP_N]
 
-_NO_BINANCE = {}          # sym -> expiry: Binance says the symbol does not exist (-1121)
-_NO_DATA = {}             # (sym, tf) -> expiry: no venue returned enough bars
-NEG_BINANCE_SEC = 6 * 3600
-NEG_DATA_SEC = 3600       # shorter, so a network blip does not hide a valid coin for long
-
 def binance_futures_klines_long(sym, tf, bars):
     """Long Binance USD-M history. Returns normalized OHLCV rows or None."""
     interval = BINANCE_INTERVAL_MAP.get(tf)
-    if not interval or _binance_skip() or _NO_BINANCE.get(sym, 0) > time.time(): return None
-    if not _fut_symbol_known(sym):
-        _NO_BINANCE[sym] = time.time() + NEG_BINANCE_SEC
-        return None
+    if not interval or _binance_skip(): return None
     out, end = [], None
     try:
         while len(out) < bars:
             params = {"symbol": f"{sym}USDT", "interval": interval, "limit": 1500}
             if end is not None: params["endTime"] = end
             r = requests.get(f"{BINANCE_FAPI_BASE}/fapi/v1/klines", params=params, timeout=15)
-            _binance_trip(r.status_code, r.text)
+            _binance_trip(r.status_code)
             if r.status_code != 200:
-                if r.status_code == 400 and "-1121" in r.text:
-                    _NO_BINANCE[sym] = time.time() + NEG_BINANCE_SEC
                 log.warning("V10 history Binance %s %s HTTP %s: %s", sym, tf, r.status_code, r.text[:180])
                 break
             data = r.json()
@@ -4938,7 +4938,7 @@ def _v10_linear_swap_symbol(ex, base):
     candidates.sort(key=lambda m: (not bool(m.get("linear")), not bool(m.get("active", True))))
     return candidates[0]["symbol"]
 
-def _v10_fetch_ccxt_futures_long(exchange_id, base, tf, bars, options, include_forming=False):
+def _v10_fetch_ccxt_futures_long(exchange_id, base, tf, bars, options):
     ex = _v10_get_futures_exchange(exchange_id, options)
     symbol = _v10_linear_swap_symbol(ex, base)
     tfms = TF_MS[tf]
@@ -4966,17 +4966,14 @@ def _v10_fetch_ccxt_futures_long(exchange_id, base, tf, bars, options, include_f
             since = newest + tfms
             if len(rows) >= bars or newest + tfms >= int(time.time() * 1000):
                 break
-    # Normalize duplicate timestamps; live scanner may explicitly request the current forming candle.
+    # Normalize duplicate timestamps and keep only completed candles.
     dedup = {r[0]: r for r in rows}
     now_ms = int(time.time() * 1000)
-    out = [dedup[k] for k in sorted(dedup)
-           if (k <= now_ms if include_forming else k + tfms <= now_ms)]
+    out = [dedup[k] for k in sorted(dedup) if k + tfms <= now_ms]
     return out[-bars:], f"{exchange_id}_linear_swap"
 
-def v10_futures_history(sym, tf, bars, preferred_source=None, minimum_override=None, include_forming=False):
+def v10_futures_history(sym, tf, bars, preferred_source=None, minimum_override=None):
     """Fetch only linear Futures; optionally pin the request to one venue."""
-    if _NO_DATA.get((sym, tf), 0) > time.time():
-        raise NoData(f"{sym}: مُستبعد مؤقتاً لـ {tf} (لا بيانات متاحة)")
     errors = []
     minimum = max(1,int(minimum_override)) if minimum_override is not None else {"4h": 210, "1h": 205, "15m": 60}.get(tf, 60)
     preferred_source=normalize_futures_source(preferred_source) if preferred_source else None
@@ -4994,7 +4991,7 @@ def v10_futures_history(sym, tf, bars, preferred_source=None, minimum_override=N
         exchanges.sort(key=lambda item: item[0] != preferred_label)
     for label, exchange_id, options in exchanges:
         try:
-            rows, _source = _v10_fetch_ccxt_futures_long(exchange_id, sym, tf, bars, options, include_forming=include_forming)
+            rows, _source = _v10_fetch_ccxt_futures_long(exchange_id, sym, tf, bars, options)
             if rows and len(rows) >= minimum:
                 log.info("V10 historical data %s %s from %s (%d bars)", sym, tf, label, len(rows))
                 return rows, f"{label}_linear_swap"
@@ -5002,7 +4999,6 @@ def v10_futures_history(sym, tf, bars, preferred_source=None, minimum_override=N
         except Exception as ex:
             errors.append(f"{label}: {type(ex).__name__}: {str(ex)[:100]}")
             log.warning("V10 history fallback failed %s %s via %s: %s", sym, tf, label, str(ex)[:180])
-    _NO_DATA[(sym, tf)] = time.time() + NEG_DATA_SEC
     raise NoData(f"{sym}: لا توجد بيانات Futures كافية لـ {tf}. " + " | ".join(errors[:5]))
 
 def metrics(trs):
@@ -5650,7 +5646,7 @@ async def cmd_portfolio(update,ctx):
         await update.message.reply_text("محفظتك فارغة. استخدم زر (إضافة للمحفظة) في أي تحليل."); return
     msg="📊 <b>محفظتك الاستثمارية:</b>\n\n"; total_pnl=0
     for item in port:
-        p,_=await asyncio.to_thread(live_price,item["sym"])
+        p,_=live_price(item["sym"])
         if p:
             pnl=(p-item["entry"])*(item["amount"]/item["entry"]); total_pnl+=pnl
             emoji="🟢" if pnl>=0 else "🔴"
@@ -6149,283 +6145,6 @@ async def cmd_neon(update,ctx):
 
 @admin_only
 @admin_only
-async def cmd_source(update,ctx):
-    "/source [N] — READ-ONLY: shows the publishing engine of each recent trade."
-    try: n=min(max(int(ctx.args[0]) if ctx.args else 15,5),100)
-    except (ValueError,TypeError): n=15
-    with store.lock:
-        rows=[dict(p) for p in store.data.get("signals",[]) if not p.get("shadow")][-n:]
-    if not rows:
-        await update.message.reply_text("لا توجد صفقات منشورة في السجل بعد."); return
-    counts={}
-    for p in rows:
-        k=str(p.get("trigger") or "غير معروف"); counts[k]=counts.get(k,0)+1
-    lines=["🔎 مصدر آخر الصفقات المنشورة (قراءة فقط)",""]
-    lines.append("الإجمالي حسب المصدر: "+" · ".join(f"{k}: {v}" for k,v in counts.items()))
-    lines.append("")
-    for p in reversed(rows):
-        ts=p.get("created_at") or p.get("opened_at") or p.get("bar_t")
-        try:
-            if ts and float(ts)>1e11: ts=float(ts)/1000.0
-            when=dt.datetime.fromtimestamp(float(ts),tz=dt.timezone.utc).strftime("%m-%d %H:%M UTC") if ts else "—"
-        except Exception: when="—"
-        side="LONG" if int(p.get("side",1))>0 else "SHORT"
-        lines.append(f"• {p.get('coin','?')} {side} · {p.get('tier','?')} · {p.get('trigger','?')} · {when}")
-    await update.message.reply_text("\n".join(lines)[:4000])
-
-RESEARCH_FEE_PCT_PER_SIDE=0.08      # taker fee per side (research assumption)
-RESEARCH_SLIP_PCT_PER_SIDE=0.05     # slippage per side (research assumption)
-
-def _approx_replay_2h(df, tf_label, cost_pct=None, last_days=None):
-    """RESEARCH ONLY: simplified LONG/SHORT rules on one timeframe, with fees + slippage deducted in R.
-    Entry = next bar open, stop 1.5 ATR, target 2R, max 30 bars, conservative tie = stop.
-    Reports the full period and the last `last_days` (holdout). Not the live SYS engine."""
-    if df is None or len(df)<260: return None
-    if cost_pct is None: cost_pct=2*(RESEARCH_FEE_PCT_PER_SIDE+RESEARCH_SLIP_PCT_PER_SIDE)
-    d=df.copy()
-    c,h,l,v=d["close"].astype(float),d["high"].astype(float),d["low"].astype(float),d["volume"].astype(float)
-    d["ema200"]=c.ewm(span=200,adjust=False).mean(); d["ema50"]=c.ewm(span=50,adjust=False).mean()
-    d["sma20"]=c.rolling(20).mean(); d["don_hi"]=h.rolling(20).max().shift(1)
-    tr=pd.concat([h-l,(h-c.shift()).abs(),(l-c.shift()).abs()],axis=1).max(axis=1)
-    d["atr"]=tr.rolling(14).mean(); d["rvol"]=v/v.rolling(20).mean()
-    cutoff=(int(d["t"].iloc[-1])-int(last_days)*86_400_000) if last_days else None
-    trades=[]; i=220; n=len(d)
-    while i<n-2:
-        r=d.iloc[i]
-        if pd.isna(r["atr"]) or r["atr"]<=0: i+=1; continue
-        side=0
-        if r["close"]>r["ema200"] and r["close"]>r["don_hi"] and r["rvol"]>1.2: side=1
-        elif r["close"]<r["ema200"] and r["ema50"]<r["ema200"] and r["close"]<r["sma20"]-2*r["atr"]: side=-1
-        if side==0: i+=1; continue
-        entry=float(d.iloc[i+1]["open"]); risk=1.5*float(r["atr"])
-        if risk<=0 or entry<=0: i+=1; continue
-        stop=entry-risk if side==1 else entry+risk
-        tp=entry+2*risk if side==1 else entry-2*risk
-        outcome=None; exit_i=min(i+1+30,n-1)
-        for j in range(i+1,min(i+1+30,n)):
-            bh,bl=float(d.iloc[j]["high"]),float(d.iloc[j]["low"])
-            if side==1:
-                if bl<=stop: outcome=-1.0; exit_i=j; break
-                if bh>=tp: outcome=2.0; exit_i=j; break
-            else:
-                if bh>=stop: outcome=-1.0; exit_i=j; break
-                if bl<=tp: outcome=2.0; exit_i=j; break
-        if outcome is None:
-            last=float(d.iloc[exit_i]["close"]); outcome=((last-entry)*side)/risk
-        cost_R=(cost_pct/100.0)*entry/risk
-        trades.append((int(d.iloc[i]["t"]),outcome-cost_R))
-        i=exit_i+1
-    def _stats(rows):
-        if not rows: return {"trades":0}
-        vals=[x for _,x in rows]; wins=sum(1 for x in vals if x>0)
-        return {"trades":len(vals),"win_rate":round(100*wins/len(vals),1),
-                "avg_R":round(sum(vals)/len(vals),2),"total_R":round(sum(vals),1)}
-    out={"tf":tf_label,"all":_stats(trades)}
-    if cutoff is not None: out["holdout"]=_stats([x for x in trades if x[0]>=cutoff])
-    return out
-
-@admin_only
-async def cmd_bt2h(update,ctx):
-    """/bt2h SYMBOL [days] — RESEARCH: same simplified rules on 2h vs 4h, net of fees+slippage, with a 182-day holdout."""
-    if not ctx.args:
-        await update.message.reply_text("الاستعمال: /bt2h BEAT 365"); return
-    sym=clean_symbol(ctx.args[0].upper())
-    try: days=max(200,min(int(ctx.args[1]),730)) if len(ctx.args)>1 else 365
-    except ValueError: days=365
-    wait=await update.message.reply_text(f"⏳ مقارنة 2h مقابل 4h على {sym} · {days} يوم (بحث فقط، بعد العمولة)")
-    def _run():
-        out=[]
-        for tf in ("4h","2h"):
-            bars=int(days*24*3600_000//TF_MS[tf])+260
-            rows,_src=v10_futures_history(sym,tf,bars,minimum_override=260)
-            df=_rows_to_df(rows,tf,bars)
-            out.append(_approx_replay_2h(df,tf,last_days=182))
-        return out
-    try:
-        res=await asyncio.to_thread(_run)
-        lines=[f"🔬 مقارنة تقريبية (بحث فقط) · {sym} · {days} يوم","قواعد مبسطة · بعد العمولة والانزلاق ليست محرك SYS الحي",""]
-        for r in res:
-            if not r: lines.append("لا بيانات"); continue
-            a=r["all"]
-            lines.append(f"{r['tf']} · كامل: صفقات {a.get('trades',0)} · إصابة {a.get('win_rate','-')}% · متوسط {a.get('avg_R','-')}R · إجمالي {a.get('total_R','-')}R")
-            h=r.get("holdout",{})
-            lines.append(f"   آخر 182 يوم: صفقات {h.get('trades',0)} · متوسط {h.get('avg_R','-')}R · إجمالي {h.get('total_R','-')}R")
-        await wait.edit_text("\n".join(lines)[:4000])
-    except Exception as ex:
-        log.warning("bt2h failed: %s",ex)
-        await wait.edit_text(f"❌ تعذّر التشغيل: {str(ex)[:200]}")
-
-@admin_only
-async def cmd_bt2hbatch(update,ctx):
-    """/bt2hbatch [COIN ...] — RESEARCH: up to 10 coins, 4h vs 2h, net of fees+slippage, 365d and 182-day holdout."""
-    coins=[clean_symbol(c.upper()) for c in (ctx.args or [])][:10] or ["AKE","BEAT","POWER","PIPPIN","EVAA"]
-    coins=list(dict.fromkeys(coins))
-    wait=await update.message.reply_text(f"⏳ اختبار {len(coins)} عملة: 4h مقابل 2h (365 يوم، بعد العمولة). قد يستغرق عدة دقائق.")
-    def _run_one(sym):
-        out={}
-        for tf in ("4h","2h"):
-            bars=int(365*24*3600_000//TF_MS[tf])+260
-            rows,_src=v10_futures_history(sym,tf,bars,minimum_override=260)
-            df=_rows_to_df(rows,tf,bars)
-            out[tf]=_approx_replay_2h(df,tf,last_days=182)
-        return out
-    results={}
-    for k,sym in enumerate(coins,1):
-        try: results[sym]=await asyncio.to_thread(_run_one,sym)
-        except Exception as ex:
-            log.warning("bt2hbatch %s: %s",sym,str(ex)[:120]); results[sym]=None
-        try: await wait.edit_text(f"⏳ {k}/{len(coins)} تم: {sym}")
-        except Exception: pass
-    def _g(r,tf,key,field):
-        try: return r[tf][key][field]
-        except Exception: return None
-    lines=["🔬 اختبار دفعة (بحث فقط، بعد العمولة والانزلاق)","","العملة | 4h كامل | 2h كامل | 4h آخر 182ي | 2h آخر 182ي  (متوسط R)"]
-    cols={"4h_all":[],"2h_all":[],"4h_ho":[],"2h_ho":[]}; wins_ho=0; n_ho=0
-    for sym in coins:
-        r=results.get(sym)
-        if not r:
-            lines.append(f"{sym}: تعذّر الاختبار"); continue
-        vals={"4h_all":_g(r,"4h","all","avg_R"),"2h_all":_g(r,"2h","all","avg_R"),
-              "4h_ho":_g(r,"4h","holdout","avg_R"),"2h_ho":_g(r,"2h","holdout","avg_R")}
-        for k2,v2 in vals.items():
-            if v2 is not None: cols[k2].append(v2)
-        if vals["4h_ho"] is not None and vals["2h_ho"] is not None:
-            n_ho+=1; wins_ho+= 1 if vals["2h_ho"]>vals["4h_ho"] else 0
-        lines.append(f"{sym}: {vals['4h_all']} | {vals['2h_all']} | {vals['4h_ho']} | {vals['2h_ho']}")
-    def _avg(xs): return round(sum(xs)/len(xs),3) if xs else None
-    lines.append("")
-    lines.append(f"المتوسط: 4h كامل {_avg(cols['4h_all'])} · 2h كامل {_avg(cols['2h_all'])} · 4h 182ي {_avg(cols['4h_ho'])} · 2h 182ي {_avg(cols['2h_ho'])}")
-    lines.append(f"2h يتفوق في آخر 182 يوم على {wins_ho} من {n_ho} عملة")
-    try: await wait.edit_text("\n".join(lines)[:4000])
-    except Exception as ex:
-        log.warning("bt2hbatch report: %s",ex); await wait.edit_text("❌ تعذّر إرسال التقرير")
-
-def _fetch_fear_greed():
-    try:
-        r=requests.get("https://api.alternative.me/fng/?limit=1",timeout=10)
-        if r.status_code!=200: return None
-        d=(r.json().get("data") or [{}])[0]
-        return int(d.get("value")), str(d.get("value_classification",""))
-    except Exception as ex:
-        log.debug("fear&greed: %s",str(ex)[:120]); return None
-
-@admin_only
-async def cmd_mood(update,ctx):
-    """/mood — READ-ONLY market context: Fear & Greed index + top movers across the merged futures universe.
-    Context only; not a signal source (research shows these alone do not produce a reliable edge)."""
-    wait=await update.message.reply_text("⏳ جاري جلب مؤشر الخوف والطمع وأعلى الحركات...")
-    fg=await asyncio.to_thread(_fetch_fear_greed)
-    rows=await asyncio.to_thread(all_futures_ticker_rows)
-    lines=["🧭 سياق السوق (قراءة فقط، ليس إشارة)",""]
-    if fg: lines.append(f"😨 الخوف والطمع: {fg[0]} ({fg[1]})")
-    else: lines.append("😨 الخوف والطمع: تعذّر الجلب")
-    ranked=[r for r in rows if float(r.get("volume") or 0)>=MIN_SIGNAL_VOL_USDT]
-    ranked.sort(key=lambda r: float(r.get("change") or 0), reverse=True)
-    if ranked:
-        lines.append(""); lines.append("🚀 أعلى 5 رابحين (24س، حجم فوق الحد):")
-        for r in ranked[:5]: lines.append(f"• {r['symbol']} {float(r['change']):+.1f}%")
-        lines.append(""); lines.append("📉 أعلى 5 خاسرين (24س، حجم فوق الحد):")
-        for r in ranked[-5:][::-1]: lines.append(f"• {r['symbol']} {float(r['change']):+.1f}%")
-    else:
-        lines.append(""); lines.append("لا توجد بيانات حركة حالياً.")
-    lines.append(""); lines.append("⚠️ للمتابعة فقط. الأبحاث المنشورة لا تثبت ربح ثابت من هذه المؤشرات وحدها.")
-    try: await wait.edit_text("\n".join(lines)[:4000])
-    except Exception as ex:
-        log.warning("mood report: %s",ex); await wait.edit_text("❌ تعذّر إرسال التقرير")
-
-def _cap_replay(df4h, df1d, cost_pct, last_days=None):
-    """RESEARCH ONLY — mechanical approximation of the CAP rules as published (not the original, which uses judgement):
-    regime = daily EMA50 vs EMA200 (closed daily bars only); BOS = 4H close beyond the 20-bar swing;
-    OTE = pullback into 61.8%-76.4% of the impulse within 15 bars; confirmation = next 4H close beyond the
-    pullback bar's extreme (CHoCH proxy); stop below the OTE zone + 0.2 ATR; target 2R; max 30 bars; fees+slippage in R."""
-    if df4h is None or df1d is None or len(df4h)<260 or len(df1d)<220: return None
-    h4=df4h.copy().sort_values("t").reset_index(drop=True)
-    d1=df1d.copy().sort_values("t").reset_index(drop=True)
-    d1["ema50"]=d1["close"].astype(float).ewm(span=50,adjust=False).mean()
-    d1["ema200"]=d1["close"].astype(float).ewm(span=200,adjust=False).mean()
-    d1["tc"]=d1["t"].astype("int64")+TF_MS["1d"]          # a daily bar is usable only after it closes
-    h4=pd.merge_asof(h4,d1[["tc","ema50","ema200"]],left_on="t",right_on="tc",direction="backward")
-    c=h4["close"].astype(float); hi=h4["high"].astype(float); lo=h4["low"].astype(float); op=h4["open"].astype(float)
-    tr=pd.concat([hi-lo,(hi-c.shift()).abs(),(lo-c.shift()).abs()],axis=1).max(axis=1)
-    atr=tr.rolling(14).mean().values
-    cl=c.values; H=hi.values; L=lo.values; O=op.values; T=h4["t"].astype("int64").values
-    e50=h4["ema50"].values; e200=h4["ema200"].values
-    cutoff=(int(T[-1])-int(last_days)*86_400_000) if last_days else None
-    if cost_pct is None: cost_pct=2*(RESEARCH_FEE_PCT_PER_SIDE+RESEARCH_SLIP_PCT_PER_SIDE)
-    trades=[]; n=len(h4); i=220
-    while i<n-40:
-        if np.isnan(e200[i]) or np.isnan(atr[i]) or atr[i]<=0: i+=1; continue
-        side=0
-        if e50[i]>e200[i] and cl[i]>H[i-20:i].max(): side=1
-        elif e50[i]<e200[i] and cl[i]<L[i-20:i].min(): side=-1
-        if side==0: i+=1; continue
-        if side==1:
-            imp_lo=L[i-20:i].min(); imp_hi=cl[i]; rng=imp_hi-imp_lo
-            z_hi=imp_hi-0.618*rng; z_lo=imp_hi-0.764*rng
-        else:
-            imp_hi=H[i-20:i].max(); imp_lo=cl[i]; rng=imp_hi-imp_lo
-            z_lo=imp_lo+0.618*rng; z_hi=imp_lo+0.764*rng
-        if rng<=0: i+=1; continue
-        entry_k=None; stop=None
-        for j in range(i+1,min(i+16,n-2)):
-            in_zone = (L[j]<=z_hi and H[j]>=z_lo)
-            if not in_zone: continue
-            k=j+1                                   # confirmation bar (CHoCH proxy)
-            if side==1 and cl[k]>H[j]: entry_k=k+1; stop=(z_lo-0.2*atr[i]); break
-            if side==-1 and cl[k]<L[j]: entry_k=k+1; stop=(z_hi+0.2*atr[i]); break
-        if entry_k is None or entry_k>=n-1: i+=1; continue
-        entry=O[entry_k]; risk=abs(entry-stop)
-        if risk<=0 or entry<=0 or (side==1 and stop>=entry) or (side==-1 and stop<=entry): i+=1; continue
-        tp=entry+2*risk if side==1 else entry-2*risk
-        outcome=None; exit_i=min(entry_k+30,n-1)
-        for m in range(entry_k,min(entry_k+30,n)):
-            if side==1:
-                if L[m]<=stop: outcome=-1.0; exit_i=m; break
-                if H[m]>=tp: outcome=2.0; exit_i=m; break
-            else:
-                if H[m]>=stop: outcome=-1.0; exit_i=m; break
-                if L[m]<=tp: outcome=2.0; exit_i=m; break
-        if outcome is None: outcome=((cl[exit_i]-entry)*side)/risk
-        cost_R=(cost_pct/100.0)*entry/risk
-        trades.append((int(T[entry_k]),outcome-cost_R))
-        i=exit_i+1
-    def _stats(rows):
-        if not rows: return {"trades":0}
-        vals=[x for _,x in rows]; wins=sum(1 for x in vals if x>0)
-        return {"trades":len(vals),"win_rate":round(100*wins/len(vals),1),
-                "avg_R":round(sum(vals)/len(vals),2),"total_R":round(sum(vals),1)}
-    out={"all":_stats(trades)}
-    if cutoff is not None: out["holdout"]=_stats([x for x in trades if x[0]>=cutoff])
-    return out
-
-@admin_only
-async def cmd_capbt(update,ctx):
-    """/capbt SYMBOL [days] — RESEARCH: mechanical approximation of the published CAP rules, net of fees+slippage, 182-day holdout."""
-    if not ctx.args:
-        await update.message.reply_text("الاستعمال: /capbt BTC 730"); return
-    sym=clean_symbol(ctx.args[0].upper())
-    try: days=max(400,min(int(ctx.args[1]),1460)) if len(ctx.args)>1 else 730
-    except ValueError: days=730
-    wait=await update.message.reply_text(f"⏳ اختبار CAP (تطبيق آلي تقريبي) على {sym} · {days} يوم")
-    def _run():
-        b4=int(days*24*3600_000//TF_MS["4h"])+260
-        b1=int(days)+260
-        r4,_=v10_futures_history(sym,"4h",b4,minimum_override=260)
-        r1,_=v10_futures_history(sym,"1d",b1,minimum_override=220)
-        return _cap_replay(_rows_to_df(r4,"4h",b4),_rows_to_df(r1,"1d",b1),None,last_days=182)
-    try:
-        r=await asyncio.to_thread(_run)
-        if not r: await wait.edit_text("❌ بيانات غير كافية"); return
-        a=r["all"]; h=r.get("holdout",{})
-        lines=[f"🔬 CAP (تطبيق آلي تقريبي، ليس البروتوكول الأصلي) · {sym} · {days} يوم",
-               "بعد العمولة والانزلاق",""]
-        lines.append(f"كامل: صفقات {a.get('trades',0)} · إصابة {a.get('win_rate','-')}% · متوسط {a.get('avg_R','-')}R · إجمالي {a.get('total_R','-')}R")
-        lines.append(f"آخر 182 يوم: صفقات {h.get('trades',0)} · متوسط {h.get('avg_R','-')}R · إجمالي {h.get('total_R','-')}R")
-        await wait.edit_text("\n".join(lines)[:4000])
-    except Exception as ex:
-        log.warning("capbt failed: %s",ex)
-        await wait.edit_text(f"❌ تعذّر التشغيل: {str(ex)[:200]}")
-
 async def cmd_diag(update,ctx):
     "/diag [N] — READ-ONLY: mirrors the live Futures scan and counts every publication/posting gate. Never publishes."
     try: n=min(max(int(ctx.args[0]) if ctx.args else 60,10),200)
@@ -8116,111 +7835,110 @@ async def cmd_shadow(update, ctx):
         f"🧪 وضع الظل — الرادار\nمغلقة: {len(rs)} | رابحة: {wins}\nمجموع R بعد الرسوم: {sum(rs):+.2f} | PF: {pf}\nمفتوحة الآن: {len(act)}\n"
         f"ملاحظة: هذه نتائج داخلية فقط، لم تُنشر لأحد.")
 
-# ---------------- Coin watch: BEAT / POWER / LAB / PIPPIN / AKE (news + automatic token unlocks) ----------------
-# Information only: every message carries a "not a recommendation" line. No price forecasts are generated.
-COIN_WATCH=[c.strip().upper() for c in _e("COIN_WATCH","BEAT,POWER,LAB,PIPPIN,AKE").split(",") if c.strip()]
-TOKENOMIST_API_KEY=_e("TOKENOMIST_API_KEY","")   # free/paid key from tokenomist.ai; without it unlock reminders stay off
-COIN_NEWS_FEEDS=["https://www.coindesk.com/arc/outboundfeeds/rss/","https://cointelegraph.com/rss"]
-COIN_WATCH_PATTERNS={
-    "BEAT":[r"\bBEAT\b"],                       # uppercase only: avoids the English word "beat"
-    "POWER":[r"\bPOWER LAB\b", r"\$POWER\b"],
-    "LAB":[r"\$LAB\b"],
-    "PIPPIN":[r"(?i)\bpippin\b"],
-    "AKE":[r"\bAKE\b", r"(?i)\bakedo\b"],
-}
+_trendspider_queue = None
+_trendspider_seen = {}
 
-def _coin_mentions(text):
-    out=[]
-    for sym in COIN_WATCH:
-        for pat in COIN_WATCH_PATTERNS.get(sym,[]):
-            if re.search(pat,text): out.append(sym); break
-    return out
-
-def _fetch_coin_news():
-    import xml.etree.ElementTree as ET
-    items=[]
-    for url in COIN_NEWS_FEEDS:
+def _trendspider_timestamp(value):
+    if isinstance(value, (int, float)):
+        stamp=float(value)
+        if stamp > 10_000_000_000: stamp /= 1000.0
+        return int(stamp)
+    if isinstance(value, str) and value.strip():
+        raw=value.strip()
         try:
-            r=requests.get(url,timeout=12,headers={"User-Agent":"Mozilla/5.0"})
-            if r.status_code!=200: continue
-            for it in ET.fromstring(r.content).iter("item"):
-                title=(it.findtext("title") or "").strip()
-                link=(it.findtext("link") or "").strip()
-                desc=re.sub(r"<[^>]+>","",it.findtext("description") or "")[:300]
-                if link: items.append((title,link,desc))
-        except Exception as ex: log.debug("coin news %s: %s",url,str(ex)[:120])
-    return items
+            stamp=float(raw)
+            if stamp > 10_000_000_000: stamp /= 1000.0
+            return int(stamp)
+        except ValueError:
+            try:
+                parsed=dt.datetime.fromisoformat(raw.replace("Z","+00:00"))
+                if parsed.tzinfo is None: parsed=parsed.replace(tzinfo=dt.timezone.utc)
+                return int(parsed.timestamp())
+            except Exception:
+                return None
+    return None
 
-def _fetch_token_unlocks():
-    """Automatic unlock calendar from Tokenomist (one request per hour covers all tokens; filtered to COIN_WATCH here)."""
-    if not TOKENOMIST_API_KEY: return None
-    today=dt.date.today(); until=today+dt.timedelta(days=60)
-    r=requests.get("https://api.tokenomist.ai/v1/unlock/events/upcoming",
-                   headers={"x-api-key":TOKENOMIST_API_KEY},
-                   params={"minUnlockDate":today.isoformat(),"maxUnlockDate":until.isoformat()},timeout=15)
-    if r.status_code!=200:
-        log.warning("Tokenomist unlocks HTTP %s: %s",r.status_code,r.text[:150]); return None
-    out=[]
-    for it in (r.json().get("data") or []):
-        sym=str(it.get("tokenSymbol","")).upper()
-        if sym not in COIN_WATCH: continue
-        ev=it.get("upcomingEvent") or {}
-        date_s=str(ev.get("unlockDate") or "")[:10]
-        amt=((ev.get("cliffUnlocks") or {}).get("totalCliffAmount"))
-        pct=it.get("releasedPercentage")
-        if date_s: out.append((sym,date_s,amt,pct))
-    return out
+def _trendspider_normalize(payload):
+    raw=(payload.get("symbol") or payload.get("ticker") or payload.get("instrument") or "")
+    raw=str(raw).strip().upper()
+    if ":" in raw: raw=raw.rsplit(":",1)[-1]
+    raw=raw.replace(".P","").replace("_PERP","").replace("-PERP","")
+    sym=clean_symbol(raw)
+    action=str(payload.get("action") or payload.get("side") or payload.get("signal") or "").strip().upper()
+    side=1 if action in ("BUY","LONG","BULL","BULLISH") else (-1 if action in ("SELL","SHORT","BEAR","BEARISH") else 0)
+    stamp=_trendspider_timestamp(payload.get("timestamp") or payload.get("time") or payload.get("timenow"))
+    event_id=str(payload.get("id") or payload.get("alert_id") or payload.get("event_id") or "")
+    if not event_id:
+        event_id=hashlib.sha256(json.dumps(payload,sort_keys=True,ensure_ascii=False,default=str).encode()).hexdigest()
+    if not sym or not side or not stamp:
+        raise ValueError("required fields: symbol, action (buy/sell), timestamp")
+    safe_payload={k:v for k,v in payload.items() if str(k).lower() not in ("secret","token")}
+    return {"id":event_id,"symbol":sym,"side":side,"timestamp":stamp,"raw":safe_payload,
+            "strategy":str(payload.get("strategy") or payload.get("name") or payload.get("alert") or "")[:40]}
 
-async def _post_both_channels(bot,text):
-    for chat in (VIP_CHANNEL_ID,CHANNEL_ID):
-        if not chat: continue
-        try: await bot.send_message(chat,text,parse_mode=ParseMode.HTML,protect_content=PROTECT,link_preview_options=NO_PREVIEW)
-        except Exception as ex: log.warning("coin watch post: %s",str(ex)[:120])
+async def _trendspider_webhook(request):
+    if _aiohttp_web is None:
+        raise RuntimeError("aiohttp is not installed")
+    if not TRENDSPIDER_SECRET:
+        return _aiohttp_web.json_response({"ok":False,"error":"webhook disabled"},status=503)
+    try:
+        payload=await request.json()
+        if not isinstance(payload,dict): raise ValueError("JSON object required")
+    except Exception as ex:
+        return _aiohttp_web.json_response({"ok":False,"error":f"invalid JSON: {str(ex)[:120]}"},status=400)
+    supplied=request.headers.get("X-Ryma-Secret","")
+    auth=request.headers.get("Authorization","")
+    if auth.lower().startswith("bearer "):
+        supplied=auth[7:].strip()
+    if not supplied:
+        supplied=str(payload.get("secret") or payload.get("token") or "")
+    if not hmac.compare_digest(str(supplied).encode("utf-8","replace"),TRENDSPIDER_SECRET.encode("utf-8")):
+        return _aiohttp_web.json_response({"ok":False,"error":"unauthorized"},status=401)
+    try:
+        alert=_trendspider_normalize(payload)
+    except Exception as ex:
+        return _aiohttp_web.json_response({"ok":False,"error":str(ex)[:160]},status=400)
+    now=int(time.time())
+    if abs(now-alert["timestamp"])>TRENDSPIDER_MAX_SKEW_SEC:
+        return _aiohttp_web.json_response({"ok":False,"error":"stale/future alert timestamp"},status=400)
+    # Keep a bounded replay cache; event IDs are consumed before enqueueing.
+    for key,seen_at in list(_trendspider_seen.items()):
+        if now-seen_at>86400: _trendspider_seen.pop(key,None)
+    if alert["id"] in _trendspider_seen:
+        return _aiohttp_web.json_response({"ok":True,"duplicate":True},status=200)
+    if _trendspider_queue is None or _trendspider_queue.full():
+        return _aiohttp_web.json_response({"ok":False,"error":"queue unavailable/full"},status=503)
+    _trendspider_seen[alert["id"]]=now
+    if len(_trendspider_seen)>5000:
+        oldest=sorted(_trendspider_seen.items(),key=lambda x:x[1])[:1000]
+        for key,_ in oldest: _trendspider_seen.pop(key,None)
+    await _trendspider_queue.put(alert)
+    return _aiohttp_web.json_response({"ok":True,"queued":True,"symbol":alert["symbol"]},status=202)
 
-async def _coin_watch_cycle(bot):
-    import html as _html
-    with store.lock:
-        seen=store.data["settings"].setdefault("coin_watch_seen",{})
-        first_run=not seen
-    # 1) news: on the very first run only mark existing items as seen, so old headlines are not posted
-    for title,link,desc in await asyncio.to_thread(_fetch_coin_news):
-        if link in seen: continue
-        seen[link]=time.time()
-        if first_run: continue
-        syms=_coin_mentions(f"{title} {desc}")
-        if not syms: continue
-        await _post_both_channels(bot,(f"📰 <b>خبر — {' / '.join(syms)}</b>\n{_html.escape(title)}\n{_html.escape(link)}\n\n"
-                                       "⚠️ معلومة للمتابعة فقط، وليست توصية شراء أو بيع."))
-    # 2) automatic unlock reminders at 7 days and 1 day before the unlock
-    unlocks=await asyncio.to_thread(_fetch_token_unlocks)
-    today=dt.date.today()
-    for sym,date_s,amt,pct in (unlocks or []):
-        try: ud=dt.date.fromisoformat(date_s)
-        except ValueError: continue
-        left=(ud-today).days
-        for threshold in (7,1):
-            key=f"unlock:{sym}:{date_s}:{threshold}"
-            if key in seen or not (0<left<=threshold): continue
-            seen[key]=time.time()
-            await _post_both_channels(bot,(f"📅 <b>تذكير فك قفل — {sym}</b>\n"
-                f"التاريخ: {date_s} (بعد {left} يوم)\n"
-                + (f"الكمية المفكوكة: {amt}\n" if amt else "")
-                + (f"نسبة المفكوك حالياً: {pct}%\n" if pct is not None else "")
-                + "\n⚠️ معلومة للمتابعة فقط، وليست توصية شراء أو بيع."))
-    with store.lock:
-        if len(seen)>1500:
-            keep=sorted(seen.items(),key=lambda kv:kv[1] if isinstance(kv[1],(int,float)) else 0,reverse=True)[:1000]
-            store.data["settings"]["coin_watch_seen"]=dict(keep)
-        store.save("settings")
+async def _trendspider_health(request):
+    return _aiohttp_web.json_response({"ok":True,"service":"ryma-trendspider-bridge"})
 
-async def coin_watch_loop(app):
-    await asyncio.sleep(300)
+async def _trendspider_worker(app):
     while True:
-        try: await _coin_watch_cycle(app.bot)
-        except Exception as ex: log.warning("coin_watch: %s",str(ex)[:160])
-        await asyncio.sleep(3600)   # hourly, as requested
+        alert=await _trendspider_queue.get()
+        try:
+            res=await asyncio.to_thread(_trendspider_signal,alert)
+            if res is None: continue
+            if not _can_post(res):
+                log.info("TrendSpider duplicate/active/cooldown skipped for %s",res["sym"]); continue
+            if not _daily_has_room(route_tier(res)):
+                log.info("TrendSpider alert skipped (daily channel limit reached) for %s",res["sym"]); continue
+            tier,sent,ok,_r=await dispatch_signal(app.bot,res,admin_copy=True)
+            if ok: log.info("TrendSpider alert published for %s (tier=%s grade=%s confirm=%s)",res["sym"],tier,res["grade"],res["ts_confirm"])
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("TrendSpider webhook processing failed")
+        finally:
+            _trendspider_queue.task_done()
 
 async def post_init(app):
+    global _trendspider_queue
     try: await app.bot.delete_webhook(drop_pending_updates=False)
     except Exception as _ex: log.debug('ignored: %s', _ex)
     try: await app.bot.set_my_commands([BotCommand(c,d) for c,d in PUBLIC_COMMANDS])
@@ -8234,13 +7952,37 @@ async def post_init(app):
         log.info(f"startup: smart_cleanup نظّفت {n} صفقة")
     except Exception as e: log.warning(f"startup cleanup: {e}")
     app.bot_data["tasks"]=[]
+    if TRENDSPIDER_ENABLED:
+        if not TRENDSPIDER_SECRET:
+            log.error("TrendSpider enabled but TRENDSPIDER_SECRET is missing; receiver remains disabled")
+        elif _aiohttp_web is None:
+            log.error("TrendSpider enabled but aiohttp is unavailable; install aiohttp")
+        else:
+            runner=None
+            try:
+                _trendspider_queue=asyncio.Queue(maxsize=TRENDSPIDER_QUEUE_MAX)
+                http_app=_aiohttp_web.Application(client_max_size=16*1024)
+                http_app.router.add_post("/trendspider",_trendspider_webhook)
+                http_app.router.add_get("/health",_trendspider_health)
+                runner=_aiohttp_web.AppRunner(http_app,access_log=None)
+                await runner.setup()
+                site=_aiohttp_web.TCPSite(runner,"0.0.0.0",TRENDSPIDER_PORT)
+                await site.start()
+                app.bot_data["trendspider_runner"]=runner
+                app.bot_data["tasks"].append(asyncio.create_task(_trendspider_worker(app)))
+                log.info("TrendSpider receiver listening on port %s",TRENDSPIDER_PORT)
+            except Exception:
+                log.exception("TrendSpider receiver failed to start; Telegram bot will continue")
+                if runner:
+                    try: await runner.cleanup()
+                    except Exception: pass
+                _trendspider_queue=None
     app.bot_data["tasks"] += [
         asyncio.create_task(autopost_loop(app)),asyncio.create_task(tracker_loop(app)),
         asyncio.create_task(free_mirror_loop(app)),
         asyncio.create_task(predict_loop(app)),asyncio.create_task(market_summary_loop(app)),
         *([asyncio.create_task(short_free_loop(app))] if SHORT_FREE_LOOP else []),asyncio.create_task(alpha_summary_loop(app)),
         asyncio.create_task(bottoms_auto_loop(app)),
-        asyncio.create_task(coin_watch_loop(app)),
         asyncio.create_task(golden_loop(app)),asyncio.create_task(promo_loop(app)),
         asyncio.create_task(whale_hunter_loop(app)),
         asyncio.create_task(weekly_report_loop(app)),asyncio.create_task(trial_notice_loop(app)),
@@ -8253,22 +7995,23 @@ async def post_init(app):
 
 async def post_shutdown(app):
     for t in app.bot_data.get("tasks",[]): t.cancel()
+    runner=app.bot_data.get("trendspider_runner")
+    if runner:
+        try: await runner.cleanup()
+        except Exception: log.exception("TrendSpider HTTP shutdown")
     try: store.flush()
     except Exception as _ex: log.debug('ignored: %s', _ex)
 
 def main():
     if not BOT_TOKEN: raise SystemExit("BOT_TOKEN not set")
     store.start_flusher()
-    app=(ApplicationBuilder().token(BOT_TOKEN)
-         .request(HTTPXRequest(connection_pool_size=16,connect_timeout=20,read_timeout=40,write_timeout=40,pool_timeout=30))
-         .get_updates_request(HTTPXRequest(connection_pool_size=2,connect_timeout=20,read_timeout=60,write_timeout=40,pool_timeout=30))
-         .post_init(post_init).post_shutdown(post_shutdown).build())
+    app=(ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build())
     handlers=[
         ("version",cmd_version),("start",cmd_start),("help",cmd_help),("myid",cmd_myid),("vip",cmd_vip),
         ("menu",cmd_menu),("daily",cmd_daily),("cross",cmd_cross),("predict",cmd_predict),
-        ("forcepost",cmd_forcepost),("clearsignals",cmd_clearsignals),("diag",cmd_diag),("source",cmd_source),
+        ("forcepost",cmd_forcepost),("clearsignals",cmd_clearsignals),("diag",cmd_diag),
         ("smartcleanup",cmd_smartcleanup),("debug",cmd_debug),("health",cmd_health),("regime",cmd_regime),("smartmoney",cmd_smartmoney),("active",cmd_active),
-        ("post",cmd_post),("bt",cmd_bt),("bt2h",cmd_bt2h),("bt2hbatch",cmd_bt2hbatch),("mood",cmd_mood),("capbt",cmd_capbt),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("perf",cmd_perf),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
+        ("post",cmd_post),("bt",cmd_bt),("backtest",cmd_bt),("btv10",cmd_bt),("btx",cmd_btx),("btcmp",cmd_btcmp),("perf",cmd_perf),("btopt",cmd_btopt),("v10set",cmd_v10set),("v10show",cmd_v10show),("bt50",cmd_bt50),
         ("scan",cmd_scan),("short",cmd_short),("delist",cmd_delist),("price",cmd_price),
         ("users",cmd_users),("testchannels",cmd_testchannels),("stats",cmd_stats),
         ("history",cmd_history),("dashboard",cmd_dashboard),
